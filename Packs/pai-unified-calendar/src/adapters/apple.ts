@@ -1,8 +1,13 @@
+import { homedir } from 'node:os';
 import type { CalendarAdapter, AppleCalendarSource, UnifiedEvent } from '../types';
 
-// Import from pai-apple-ecosystem (absolute path)
-const PAI_PACKS = process.env.PAI_PACKS || '/Users/benjamin/EscapeVelocity/PersonalAI/PAI/Packs';
-const APPLE_ECOSYSTEM_PATH = `${PAI_PACKS}/pai-apple-ecosystem/src`;
+// Apple Calendar comes from TinkerBelle's tb-apple (@tinkerbelle/apple), which replaced the
+// pai-apple-ecosystem pack (TinkerBelle-b88w.3). Its compat module keeps the pack's
+// getEvents(startDate, endDate, calendarName?) signature and field names; dates are ISO 8601
+// now (parseAppleDate below tries new Date() first, so they parse), and id is the event's uid.
+// TB_APPLE_SRC points at another checkout's cli/apple/src; the default is the installed one.
+const TB_APPLE_SRC =
+  process.env.TB_APPLE_SRC || `${homedir()}/EscapeVelocity/TinkerBelle-installed/cli/apple/src`;
 
 interface AppleEvent {
   id: string;
@@ -65,7 +70,7 @@ export const appleAdapter: CalendarAdapter = {
     endDate: Date
   ): Promise<UnifiedEvent[]> {
     // Dynamically import to avoid issues if not on macOS
-    const { getEvents } = await import(`${APPLE_ECOSYSTEM_PATH}/calendar/index`);
+    const { getEvents } = await import(`${TB_APPLE_SRC}/compat`);
 
     let allEvents: AppleEvent[] = [];
 

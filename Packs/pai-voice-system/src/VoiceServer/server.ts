@@ -11,7 +11,7 @@
 
 import { serve } from "bun";
 import { spawn } from "child_process";
-import { homedir } from "os";
+import { homedir, hostname } from "os";
 import { join } from "path";
 import { existsSync, readFileSync } from "fs";
 
@@ -101,10 +101,13 @@ async function speakViaDante(
     if (DANTE_TTS_TOKEN) {
       headers['Authorization'] = `Bearer ${DANTE_TTS_TOKEN}`;
     }
+    // `host` lets the gateway's spoken-line log say where a line came from;
+    // the LAN Macs have no reverse-DNS records it could infer that from.
+    // (`voice` is already the persona name; the gateway logs it as persona.)
     const response = await fetch(`${DANTE_TTS_URL}/speak`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ text, voice, speed }),
+      body: JSON.stringify({ text, voice, speed, host: hostname() }),
       signal: controller.signal,
     });
 

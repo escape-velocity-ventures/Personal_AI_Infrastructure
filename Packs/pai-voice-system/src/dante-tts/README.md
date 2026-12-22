@@ -1,74 +1,99 @@
-# Dante TTS Gateway
+# Dante TTS Gateway (house voice)
 
-HTTP endpoint that accepts text and speaks it over the Dante audio network via plato's Dante USB I/O Module.
+Plato's house TTS: accepts text over HTTP, synthesises it with the in-cluster
+Qwen3-TTS engine, and plays it on the house output (the "Multichannel Out"
+stack: Dante USB I/O Module + local speakers). Runs on plato as launchd job
+`com.aurelia.dante-tts`, port `8770`.
+
+Every agent's voice line in the house comes through here. Hooks on plato post
+to `localhost:8770/notify`; the voice servers on other hosts
+(`../VoiceServer/server.ts`, tier 1) forward to `plato.local:8770/speak`.
+
+## Spoken-line log
+
+Every line accepted for speech is recorded with the time, originating host,
+requested persona, voice, endpoint, text and outcome.
+
+| Route | What |
+|---|---|
+| `GET /lines` | Live page: the last 50 lines, updating as they're spoken |
+| `GET /lines/stream` | Server-sent events: `snapshot`, then `line` / `update` |
+| `GET /log` | The same lines as JSON |
+
+Open **http://plato.local:8770/lines** on the home network.
+
+These three routes need no token (a browser can't send one) and are
+**LAN only**: they answer only when the caller's socket address is private and
+the request carries no proxy/tunnel header (`cf-connecting-ip`,
+`x-forwarded-for`, `forwarded`, …). Through any tunnel they return 403.
+
+- **Host** comes from the caller's socket address: loopback → this machine's
+  name, otherwise reverse DNS (short name), otherwise the IP. `hostSource`
+  says which.
+- **Persona** is the identity the caller *asked* for (`agent`, then `persona`,
+  `voice`, `voice_name`), recorded before voice mapping. The voice map falls
+  back to the default voice for unknown names, so logging the resolved voice
+  would mislabel them.
+- **Outcome**: `queued` → `speaking` → one of `played`, `ducked` (call mic
+  hot; Dante only, attenuated), `fallback` (audio-route failed, afplay worked),
+  `suppressed`, `dropped` (queue cleared), `failed`.
+- `/tts` (render bytes for Slack) is not logged: nothing is spoken.
+
+Records are appended to `~/Library/Logs/dante-tts/spoken-lines.jsonl` once
+final (rotated at 20 MB, one previous generation kept as `.1`). On restart the
+newest 50 are reloaded so the page isn't blank.
 
 ## API
 
-### `POST /speak` — Immediate playback (blocks until done)
-```bash
-curl -X POST http://plato:8770/speak \
-  -H "Content-Type: application/json" \
-  -d '{"text": "Alert: worker3 disk pressure critical", "agent": "tinkerbelle"}'
-```
+| Route | Auth | What |
+|---|---|---|
+| `POST /notify` | token* | PAI hook payload (`message`, `voice`/`voice_name`, `agent`); queued unless `queue: false` |
+| `POST /speak` | token* | `{text, voice?, agent?}`; synthesise and play, blocks until done |
+| `POST /speak/queue` | token* | `{text, voice?, agent?, priority?}`; queued, higher priority sooner |
+| `DELETE /speak/queue` | token* | Clear the queue |
+| `POST /tts` | token* | Return WAV bytes, no playback |
+| `GET /status`, `GET /voices` | token* | Queue state, call-mic state; voice names |
+| `GET /health` | none | Backend health and counters |
 
-### `POST /speak/queue` — Queued playback (non-blocking, sequential)
-```bash
-curl -X POST http://plato:8770/speak/queue \
-  -H "Content-Type: application/json" \
-  -d '{"text": "Good morning", "agent": "aurelia", "priority": 5}'
-```
+\* `Authorization: Bearer $DANTE_TTS_TOKEN`. A request from this machine's own
+loopback address with no proxy headers needs no token. That is decided from
+the socket address, not the `Host` header, which any client can set.
 
-### `GET /health` — Health check
-### `GET /status` — Queue status and current playback
-### `GET /voices` — Available voices
-### `DELETE /speak/queue` — Clear the queue
+## Environment
 
-## Request Body
+| Variable | Default | |
+|---|---|---|
+| `DANTE_TTS_PORT` | `8770` | |
+| `QWEN_TTS_URL` | `http://192.168.7.11:8889` | In-cluster Qwen3-TTS VIP |
+| `DEFAULT_VOICE` | `aurelia` | |
+| `DANTE_TTS_TOKEN` | — | Injected by `start-with-secrets.sh` from `tb-sec get dante`; never in the plist |
+| `DANTE_OUTPUT_DEVICE` | `Dante USB I/O Module` | Plato's plist sets `Multichannel Out` |
+| `DANTE_TTS_CALL_DEVICE`, `DANTE_TTS_CALL_VOLUME` | `Dante USB I/O Module`, `0.2` | Where/how loud while a call mic is hot |
+| `AUDIO_ROUTE_BIN` | `./audio-route` | Built from `audio-route.swift` |
+| `SPOKEN_LOG_PATH` | `~/Library/Logs/dante-tts/spoken-lines.jsonl` | |
+| `SPOKEN_LOG_CAPACITY` | `50` | Lines kept for the live page |
 
-| Field | Type | Required | Default | Description |
-|-------|------|----------|---------|-------------|
-| `text` | string | yes | — | Text to speak (max 5000 chars) |
-| `voice` | string | no | Aurelia's voice | ElevenLabs voice ID |
-| `model` | string | no | `eleven_multilingual_v2` | ElevenLabs model |
-| `agent` | string | no | — | Calling agent name (for logging) |
-| `priority` | number | no | 0 | Queue priority (higher = sooner) |
-
-## Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `DANTE_TTS_PORT` | `8770` | Listen port |
-| `ELEVENLABS_API_KEY` | — | Required |
-| `DEFAULT_VOICE_ID` | `odyUrTN5HMVKujvVAgWW` | Default voice |
-| `TTS_MODEL` | `eleven_multilingual_v2` | ElevenLabs model |
-| `DANTE_TTS_TOKEN` | — | Optional bearer token auth |
-
-## Setup
+## Install / update on plato
 
 ```bash
-# Run directly
-ELEVENLABS_API_KEY=... bun run server.ts
-
-# Install as LaunchAgent
-# Edit the plist to set ELEVENLABS_API_KEY, then:
-cp com.aurelia.dante-tts.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.aurelia.dante-tts.plist
+cd ~/EscapeVelocity/PersonalAI/PAI/Packs/pai-voice-system/src/dante-tts
+swiftc -O audio-route.swift -o audio-route      # once, and after audio-route.swift changes
 ```
 
-## Usage from TinkerBelle (in-cluster)
+The plist's `ProgramArguments` must point at this directory's
+`start-with-secrets.sh`; it passes only non-secret config. Then:
 
-TinkerBelle agents can speak on the Dante network by POSTing to this endpoint.
-The endpoint must be reachable from the cluster (via Tailscale at `100.86.134.85:8770`
-or via Cloudflare Tunnel).
-
-```typescript
-await fetch("http://100.86.134.85:8770/speak/queue", {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({
-    text: "Critical alert: etcd latency exceeding threshold on worker1",
-    agent: "tinkerbelle",
-    priority: 10,
-  }),
-});
+```bash
+launchctl kickstart -k gui/$(id -u)/com.aurelia.dante-tts
+curl -s localhost:8770/health                     # "status":"ok"
+curl -s localhost:8770/log | head -c 300          # {"capacity":50,"lines":[...]}
 ```
+
+## Tests
+
+```bash
+bun test ./spoken-log.test.ts
+```
+
+Runs the real server against a fake Qwen backend and a fake `audio-route`, so
+no audio hardware or cluster access is needed.

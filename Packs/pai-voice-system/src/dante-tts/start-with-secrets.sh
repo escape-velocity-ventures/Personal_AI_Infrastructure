@@ -12,4 +12,5 @@ if [ -z "$DANTE_TTS_TOKEN" ]; then
 fi
 export DANTE_TTS_TOKEN
 
-exec /Users/benjamin/.bun/bin/bun run /Users/benjamin/.openclaw/workspace/services/dante-tts/server.ts
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "${BUN_BIN:-$HOME/.bun/bin/bun}" run "$HERE/server.ts"

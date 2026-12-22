@@ -16,7 +16,27 @@
  *   GET  /voices       — List available voices
  *   GET  /status       — Queue status
  *   DELETE /speak/queue — Clear the queue
+ *
+ * Spoken-line log (LAN only, no token; refused through any proxy or tunnel):
+ *   GET  /lines        — live page of the last SPOKEN_LOG_CAPACITY lines
+ *   GET  /lines/stream — server-sent events: snapshot, then line/update
+ *   GET  /log          — the same lines as JSON
  */
+
+import { linesPage } from "./lines-page";
+import {
+  HostResolver,
+  SpokenLog,
+  declaredHost,
+  isLanDirect,
+  isLoopback,
+  requestedPersona,
+  shortHost,
+  sseResponse,
+  type Outcome,
+  type SpokenLine,
+} from "./spoken-log";
+import { hostname as _hostname } from "os";
 
 // ── Config ──────────────────────────────────────────────────────
 
@@ -33,8 +53,8 @@ const DANTE_OUTPUT_DEVICE = process.env.DANTE_OUTPUT_DEVICE || "Dante USB I/O Mo
 const SWITCH_AUDIO_SOURCE = "/opt/homebrew/bin/SwitchAudioSource";
 // Plays to one device without changing the system default output, and reports
 // whether a real mic (Logitech BRIO for a handed-off iPhone call) is running.
-const AUDIO_ROUTE = process.env.AUDIO_ROUTE_BIN
-  || "/Users/benjamin/.openclaw/workspace/services/dante-tts/audio-route";
+// Built from audio-route.swift beside this file (see README).
+const AUDIO_ROUTE = process.env.AUDIO_ROUTE_BIN || `${import.meta.dir}/audio-route`;
 // Utterance gain while a call mic is hot, or while some other app is playing.
 // Leaves the Dante zone volume alone, so the other audio stays put.
 const CALL_DUCK_VOLUME = Number(process.env.DANTE_TTS_CALL_VOLUME ?? "0.2");
@@ -43,6 +63,10 @@ const CALL_DUCK_VOLUME = Number(process.env.DANTE_TTS_CALL_VOLUME ?? "0.2");
 // Dante only, attenuated. The PnP beside the mic gets nothing.
 const CALL_DANTE_DEVICE = process.env.DANTE_TTS_CALL_DEVICE || "Dante USB I/O Module";
 const CALL_OMIT_DEVICES = ["USB PnP Audio Device", "Multichannel Out"];
+// Durable, not /tmp: a reboot must not erase who said what.
+const SPOKEN_LOG_PATH = process.env.SPOKEN_LOG_PATH
+  || `${process.env.HOME || "/tmp"}/Library/Logs/dante-tts/spoken-lines.jsonl`;
+const SPOKEN_LOG_CAPACITY = Math.max(1, parseInt(process.env.SPOKEN_LOG_CAPACITY || "50") || 50);
 
 // ── Voice mapping ───────────────────────────────────────────────
 // Map agent names to Qwen3 voices. Falls back to DEFAULT_VOICE.
@@ -79,6 +103,7 @@ interface QueueItem {
   priority: number;
   agent?: string;
   createdAt: number;
+  line: SpokenLine;
 }
 
 const playQueue: QueueItem[] = [];
@@ -86,6 +111,34 @@ let isPlaying = false;
 let currentItem: QueueItem | null = null;
 let totalPlayed = 0;
 let qwenHealthy = false;
+
+const spokenLog = new SpokenLog({ path: SPOKEN_LOG_PATH, capacity: SPOKEN_LOG_CAPACITY });
+const seeded = spokenLog.seed();
+const hostResolver = new HostResolver();
+
+/** Record a line the moment it is accepted, attributed to its sender. */
+async function beginLine(
+  ip: string,
+  endpoint: string,
+  body: unknown,
+  text: string,
+  voice: string,
+  outcome: "queued" | "speaking",
+): Promise<SpokenLine> {
+  const { host, source } = await hostResolver.resolve(ip, declaredHost(body));
+  return spokenLog.begin({
+    host,
+    hostSource: source,
+    ip,
+    persona: requestedPersona(body),
+    voice,
+    endpoint,
+    text,
+    outcome,
+  });
+}
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // Ensure temp directory exists
 const fs = require("fs");
@@ -192,7 +245,12 @@ function otherOutput(): { busy: boolean; detail: string } {
 
 // ── Playback ────────────────────────────────────────────────────
 
-async function playFile(filepath: string): Promise<void> {
+interface PlayResult {
+  outcome: Extract<Outcome, "played" | "ducked" | "fallback" | "suppressed" | "failed">;
+  error?: string;
+}
+
+async function playFile(filepath: string): Promise<PlayResult> {
   const call = callMic();
   if (call.busy) {
     // Do not switch the default output. The call is using it.
@@ -204,7 +262,7 @@ async function playFile(filepath: string): Promise<void> {
       try {
         fs.unlinkSync(filepath);
       } catch {}
-      return;
+      return { outcome: "suppressed", error: `call in progress (${call.detail}); sink includes local speakers` };
     }
     console.log(
       `[TTS] Call mic in use (${call.detail}); ${CALL_DANTE_DEVICE} at ${CALL_DUCK_VOLUME}; USB PnP Audio Device omitted`
@@ -221,13 +279,14 @@ async function playFile(filepath: string): Promise<void> {
         console.warn(
           `[TTS] Ducked playback failed (${code}): ${errText}; left the call's output device alone`
         );
+        return { outcome: "failed", error: `ducked playback exit ${code}: ${errText}` };
       }
+      return { outcome: "ducked" };
     } finally {
       try {
         fs.unlinkSync(filepath);
       } catch {}
     }
-    return;
   }
 
   // No open call mic. Play the stacked output at full gain. The player
@@ -246,8 +305,13 @@ async function playFile(filepath: string): Promise<void> {
     if (code !== 0) {
       console.warn(`[TTS] Routed playback failed (${code}); afplay on the current output`);
       const fallback = Bun.spawn(["afplay", filepath], { stdout: "pipe", stderr: "pipe" });
-      await fallback.exited;
+      const fbCode = await fallback.exited;
+      if (fbCode !== 0) {
+        return { outcome: "failed", error: `audio-route exit ${code}, afplay exit ${fbCode}` };
+      }
+      return { outcome: "fallback", error: `audio-route exit ${code}: ${errText}` };
     }
+    return { outcome: "played" };
   } finally {
     try {
       fs.unlinkSync(filepath);
@@ -261,15 +325,19 @@ async function processQueue(): Promise<void> {
   isPlaying = true;
   currentItem = playQueue.shift()!;
 
+  const line = currentItem.line;
   try {
     console.log(
-      `[TTS] Playing: "${currentItem.text.substring(0, 60)}..." (voice: ${currentItem.voice}, agent: ${currentItem.agent || "unknown"})`
+      `[TTS] Playing: "${currentItem.text.substring(0, 60)}..." (voice: ${currentItem.voice}, persona: ${line.persona}, host: ${line.host})`
     );
+    spokenLog.start(line);
     const filepath = await synthesize(currentItem.text, currentItem.voice);
-    await playFile(filepath);
+    const result = await playFile(filepath);
+    spokenLog.finish(line, result.outcome, result.error);
     totalPlayed++;
   } catch (error) {
     console.error(`[TTS] Playback error: ${error}`);
+    spokenLog.finish(line, "failed", errText(error));
   } finally {
     currentItem = null;
     isPlaying = false;
@@ -296,14 +364,13 @@ async function probeQwen(): Promise<boolean> {
 
 // ── Auth ────────────────────────────────────────────────────────
 
-function checkAuth(req: Request): boolean {
+function checkAuth(req: Request, ip: string): boolean {
   // Local hooks run on the same machine and don't attach bearer tokens.
-  const host = (req.headers.get("host") || "").toLowerCase();
-  if (
-    host.startsWith("localhost:") ||
-    host.startsWith("127.0.0.1:") ||
-    host.startsWith("[::1]:")
-  ) {
+  // Decide that from the socket's peer address. The Host header is chosen by
+  // the client, so "Host: localhost:8770" from any LAN machine used to skip
+  // the token entirely. A tunnel (cloudflared) also connects from loopback, so
+  // a request carrying proxy headers is never treated as local.
+  if (isLoopback(ip) && isLanDirect(ip, req.headers)) {
     return true;
   }
   if (!API_TOKEN) return true;
@@ -313,10 +380,42 @@ function checkAuth(req: Request): boolean {
 
 // ── Server ──────────────────────────────────────────────────────
 
+const GATEWAY_HOST = shortHost(_hostname());
+
 Bun.serve({
   port: PORT,
-  async fetch(req) {
+  async fetch(req, server) {
     const url = new URL(req.url);
+    const ip = server.requestIP(req)?.address ?? "";
+
+    // Spoken-line log: read-only, LAN only, no token (a browser can't send
+    // one). Refused outright when the request came through a proxy/tunnel.
+    if (
+      req.method === "GET" &&
+      (url.pathname === "/lines" || url.pathname === "/lines/stream" || url.pathname === "/log")
+    ) {
+      if (!isLanDirect(ip, req.headers)) {
+        return Response.json({ error: "LAN only" }, { status: 403 });
+      }
+      if (url.pathname === "/lines") {
+        return new Response(linesPage(SPOKEN_LOG_CAPACITY, GATEWAY_HOST), {
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy":
+              "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+            "X-Frame-Options": "DENY",
+          },
+        });
+      }
+      if (url.pathname === "/lines/stream") {
+        // An event stream is idle between lines; don't let the server's idle
+        // timer close it (the stream also sends a keepalive comment).
+        (server as any).timeout?.(req, 0);
+        return sseResponse(spokenLog);
+      }
+      return Response.json({ capacity: SPOKEN_LOG_CAPACITY, lines: spokenLog.recent() });
+    }
 
     // Health check
     if (url.pathname === "/health") {
@@ -333,7 +432,7 @@ Bun.serve({
     }
 
     // Auth check for all other routes
-    if (!checkAuth(req)) {
+    if (!checkAuth(req, ip)) {
       return Response.json({ error: "Unauthorized" }, { status: 401 });
     }
 
@@ -389,10 +488,12 @@ Bun.serve({
         );
       }
 
+      const voice = resolveVoice(body.voice, body.agent);
+      const line = await beginLine(ip, "/speak", body, body.text, voice, "speaking");
       try {
-        const voice = resolveVoice(body.voice, body.agent);
         const filepath = await synthesize(body.text, voice);
-        await playFile(filepath);
+        const result = await playFile(filepath);
+        spokenLog.finish(line, result.outcome, result.error);
         totalPlayed++;
 
         return Response.json({
@@ -402,6 +503,7 @@ Bun.serve({
           agent: body.agent,
         });
       } catch (error) {
+        spokenLog.finish(line, "failed", errText(error));
         return Response.json(
           { error: error instanceof Error ? error.message : String(error) },
           { status: 500 }
@@ -477,6 +579,7 @@ Bun.serve({
           priority: body.priority || 0,
           agent: body.agent,
           createdAt: Date.now(),
+          line: await beginLine(ip, "/notify", body, text, voice, "queued"),
         };
 
         const insertIdx = playQueue.findIndex((q) => q.priority < item.priority);
@@ -496,9 +599,11 @@ Bun.serve({
         });
       }
 
+      const line = await beginLine(ip, "/notify", body, text, voice, "speaking");
       try {
         const filepath = await synthesize(text, voice);
-        await playFile(filepath);
+        const result = await playFile(filepath);
+        spokenLog.finish(line, result.outcome, result.error);
         totalPlayed++;
         return Response.json({
           status: "success",
@@ -506,6 +611,7 @@ Bun.serve({
           voice,
         });
       } catch (error) {
+        spokenLog.finish(line, "failed", errText(error));
         return Response.json(
           { error: error instanceof Error ? error.message : String(error) },
           { status: 500 }
@@ -534,6 +640,7 @@ Bun.serve({
         priority: body.priority || 0,
         agent: body.agent,
         createdAt: Date.now(),
+        line: await beginLine(ip, "/speak/queue", body, body.text, voice, "queued"),
       };
 
       // Insert by priority (higher = sooner)
@@ -559,6 +666,7 @@ Bun.serve({
     // Clear queue
     if (req.method === "DELETE" && url.pathname === "/speak/queue") {
       const cleared = playQueue.length;
+      for (const q of playQueue) spokenLog.finish(q.line, "dropped", "queue cleared");
       playQueue.length = 0;
       return Response.json({ ok: true, cleared });
     }
@@ -579,6 +687,7 @@ Bun.serve({
   console.log(`   Auth: ${API_TOKEN ? "enabled" : "open (no token)"}`);
   console.log(`   Temp: ${TEMP_DIR}`);
   console.log(`   Dante output device: ${DANTE_OUTPUT_DEVICE}`);
+  console.log(`   Spoken-line log: ${SPOKEN_LOG_PATH} (${seeded} restored; page at /lines, LAN only)`);
   console.log(`   Call duck: ${CALL_DUCK_VOLUME} on ${CALL_DANTE_DEVICE}; omits USB PnP Audio Device`);
   console.log(`   Speech ducks TTS to 0.05 while someone is talking`);
   console.log(

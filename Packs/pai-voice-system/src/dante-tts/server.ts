@@ -17,7 +17,8 @@
  *   GET  /status       — Queue status
  *   DELETE /speak/queue — Clear the queue
  *
- * Spoken-line log (LAN only, no token; refused through any proxy or tunnel):
+ * Spoken-line log (LAN only, no token; refused through any proxy or tunnel,
+ * and unless Host is one of this machine's own names — no DNS rebinding):
  *   GET  /lines        — live page of the last SPOKEN_LOG_CAPACITY lines
  *   GET  /lines/stream — server-sent events: snapshot, then line/update
  *   GET  /log          — the same lines as JSON
@@ -27,16 +28,18 @@ import { linesPage } from "./lines-page";
 import {
   HostResolver,
   SpokenLog,
+  bearerMatches,
   declaredHost,
-  isLanDirect,
-  isLoopback,
+  isLanPageRequest,
+  isLocalHookRequest,
+  ownHostNames,
   requestedPersona,
   shortHost,
   sseResponse,
   type Outcome,
   type SpokenLine,
 } from "./spoken-log";
-import { hostname as _hostname } from "os";
+import { hostname as _hostname, networkInterfaces as _networkInterfaces } from "os";
 
 // ── Config ──────────────────────────────────────────────────────
 
@@ -364,18 +367,27 @@ async function probeQwen(): Promise<boolean> {
 
 // ── Auth ────────────────────────────────────────────────────────
 
+// Our own names and interface addresses, refreshed each minute (DHCP).
+let _ownNames = { at: 0, names: new Set<string>() };
+function ownNames(): Set<string> {
+  if (Date.now() - _ownNames.at > 60_000) {
+    const addrs = Object.values(_networkInterfaces()).flat().map((i) => i?.address ?? "").filter(Boolean);
+    _ownNames = { at: Date.now(), names: ownHostNames(_hostname(), addrs) };
+  }
+  return _ownNames.names;
+}
+
 function checkAuth(req: Request, ip: string): boolean {
-  // Local hooks run on the same machine and don't attach bearer tokens.
-  // Decide that from the socket's peer address. The Host header is chosen by
-  // the client, so "Host: localhost:8770" from any LAN machine used to skip
-  // the token entirely. A tunnel (cloudflared) also connects from loopback, so
-  // a request carrying proxy headers is never treated as local.
-  if (isLoopback(ip) && isLanDirect(ip, req.headers)) {
+  // Local hooks on this machine don't attach bearer tokens. That exemption
+  // needs ALL of: a loopback socket (not the Host header, which the client
+  // chooses), no proxy headers (cloudflared connects from loopback too), a
+  // Host that is one of our own names (refuses DNS rebinding), and no Origin
+  // (a web page in this machine's browser always sends one).
+  if (isLocalHookRequest(ip, req.headers, ownNames())) {
     return true;
   }
-  if (!API_TOKEN) return true;
-  const auth = req.headers.get("Authorization");
-  return auth === `Bearer ${API_TOKEN}`;
+  // Fail closed: with no token configured, nothing but a local hook passes.
+  return bearerMatches(req.headers.get("Authorization"), API_TOKEN);
 }
 
 // ── Server ──────────────────────────────────────────────────────
@@ -394,8 +406,8 @@ Bun.serve({
       req.method === "GET" &&
       (url.pathname === "/lines" || url.pathname === "/lines/stream" || url.pathname === "/log")
     ) {
-      if (!isLanDirect(ip, req.headers)) {
-        return Response.json({ error: "LAN only" }, { status: 403 });
+      if (!isLanPageRequest(ip, req.headers, ownNames())) {
+        return Response.json({ error: "LAN only, addressed to this host" }, { status: 403 });
       }
       if (url.pathname === "/lines") {
         return new Response(linesPage(SPOKEN_LOG_CAPACITY, GATEWAY_HOST), {
@@ -684,7 +696,9 @@ Bun.serve({
   console.log(`   Backend: Qwen3-TTS @ ${QWEN_TTS_URL}`);
   console.log(`   Backend status: ${qwenHealthy ? "✅ healthy" : "❌ unreachable"}`);
   console.log(`   Default voice: ${DEFAULT_VOICE}`);
-  console.log(`   Auth: ${API_TOKEN ? "enabled" : "open (no token)"}`);
+  console.log(
+    `   Auth: ${API_TOKEN ? "enabled" : "NO TOKEN: only local hooks are accepted; every other caller gets 401"}`
+  );
   console.log(`   Temp: ${TEMP_DIR}`);
   console.log(`   Dante output device: ${DANTE_OUTPUT_DEVICE}`);
   console.log(`   Spoken-line log: ${SPOKEN_LOG_PATH} (${seeded} restored; page at /lines, LAN only)`);

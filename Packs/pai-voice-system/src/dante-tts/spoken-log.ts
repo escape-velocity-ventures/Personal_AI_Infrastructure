@@ -13,6 +13,7 @@ import { appendFileSync, existsSync, mkdirSync, openSync, readSync, closeSync, r
 import { dirname } from "path";
 import { hostname } from "os";
 import { reverse } from "dns/promises";
+import { timingSafeEqual } from "crypto";
 
 // ── Types ───────────────────────────────────────────────────────
 
@@ -123,6 +124,79 @@ export const FORWARDING_HEADERS = [
 export function isLanDirect(ip: string, headers: Headers): boolean {
   if (!isPrivateLan(ip)) return false;
   return FORWARDING_HEADERS.every((h) => !headers.has(h));
+}
+
+/**
+ * The hostname part of a Host header: lowercased, port and IPv6 brackets
+ * removed, trailing dot dropped. "" when absent or malformed.
+ */
+export function parseHostHeader(value: string | null): string {
+  const s = (value || "").trim().toLowerCase();
+  if (!s) return "";
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    if (end === -1) return "";
+    const rest = s.slice(end + 1);
+    if (rest && !/^:\d{1,5}$/.test(rest)) return "";
+    return s.slice(1, end);
+  }
+  const colon = s.lastIndexOf(":");
+  const name = colon === -1 ? s : s.slice(0, colon);
+  if (colon !== -1 && !/^\d{1,5}$/.test(s.slice(colon + 1))) return "";
+  if (name.includes(":")) return ""; // bare IPv6 without brackets is not a valid Host
+  return name.replace(/\.$/, "");
+}
+
+/**
+ * Every name and address by which this machine may legitimately be asked for.
+ * A browser sends the name it resolved, so a DNS-rebinding page arrives with
+ * its own domain in Host; anything outside this set is not us.
+ */
+export function ownHostNames(fullHostname: string, interfaceAddresses: string[]): Set<string> {
+  const names = new Set<string>(["localhost", "127.0.0.1", "::1"]);
+  const full = (fullHostname || "").trim().toLowerCase().replace(/\.$/, "");
+  if (full) {
+    names.add(full);
+    const short = shortHost(full);
+    names.add(short);
+    names.add(`${short}.local`);
+  }
+  for (const a of interfaceAddresses) {
+    const n = normalizeIp(a);
+    if (n) names.add(n);
+  }
+  return names;
+}
+
+export function isOwnHost(hostHeader: string | null, names: Set<string>): boolean {
+  const h = parseHostHeader(hostHeader);
+  return h !== "" && names.has(normalizeIp(h));
+}
+
+/**
+ * A read of the LAN-only log routes: direct from the LAN, and addressed to
+ * one of our own names (refuses DNS rebinding).
+ */
+export function isLanPageRequest(ip: string, headers: Headers, names: Set<string>): boolean {
+  return isLanDirect(ip, headers) && isOwnHost(headers.get("host"), names);
+}
+
+/**
+ * A hook on this machine, which may skip the token: loopback socket, no proxy
+ * headers, addressed to our own name, and no Origin. Hooks (bun, curl) send
+ * no Origin; every browser POST does, so a web page open on this machine
+ * cannot use the loopback exemption.
+ */
+export function isLocalHookRequest(ip: string, headers: Headers, names: Set<string>): boolean {
+  return isLoopback(ip) && isLanPageRequest(ip, headers, names) && !headers.has("origin");
+}
+
+/** Constant-time bearer token check. An empty expected token never matches. */
+export function bearerMatches(authorization: string | null, token: string): boolean {
+  if (!token || !authorization) return false;
+  const a = Buffer.from(authorization);
+  const b = Buffer.from(`Bearer ${token}`);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 // ── Attribution ─────────────────────────────────────────────────

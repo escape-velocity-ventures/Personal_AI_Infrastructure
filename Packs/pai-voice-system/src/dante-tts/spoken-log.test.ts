@@ -5,7 +5,13 @@ import { join } from "path";
 import {
   HostResolver,
   SpokenLog,
+  bearerMatches,
   declaredHost,
+  isLanPageRequest,
+  isLocalHookRequest,
+  isOwnHost,
+  ownHostNames,
+  parseHostHeader,
   isLanDirect,
   isLoopback,
   isPrivateLan,
@@ -213,76 +219,162 @@ describe("SpokenLog", () => {
   });
 });
 
+// ── Request origin: executed truth tables ───────────────────────
+
+describe("parseHostHeader", () => {
+  const rows: Array<[string | null, string]> = [
+    ["localhost:8770", "localhost"],
+    ["PLATO.local:8770", "plato.local"],
+    ["127.0.0.1:8770", "127.0.0.1"],
+    ["[::1]:8770", "::1"],
+    ["[::1]", "::1"],
+    ["plato.lan.example.org.", "plato.lan.example.org"],
+    ["192.168.7.11", "192.168.7.11"],
+    ["attacker.example:80", "attacker.example"],
+    ["", ""],
+    [null, ""],
+    ["host:notaport", ""],
+    ["[::1]junk", ""],
+    ["::1", ""],
+  ];
+  for (const [input, want] of rows) {
+    test(`${JSON.stringify(input)} → ${JSON.stringify(want)}`, () => {
+      expect(parseHostHeader(input)).toBe(want);
+    });
+  }
+});
+
+describe("ownHostNames / isOwnHost", () => {
+  const names = ownHostNames("plato.lan.example.org", ["192.168.7.11", "::ffff:10.0.0.4", "fe80::1%en0", "127.0.0.1"]);
+  const rows: Array<[string, boolean]> = [
+    ["localhost:8770", true],
+    ["127.0.0.1:8770", true],
+    ["[::1]:8770", true],
+    ["plato:8770", true],
+    ["plato.local:8770", true],
+    ["plato.lan.example.org:8770", true],
+    ["192.168.7.11:8770", true],
+    ["10.0.0.4:8770", true],
+    ["[fe80::1]:8770", true],
+    ["attacker.example:8770", false],    // DNS rebinding
+    ["plato.attacker.example", false],
+    ["scylla.local:8770", false],
+    ["", false],
+  ];
+  for (const [host, want] of rows) {
+    test(`Host ${JSON.stringify(host)} → own=${want}`, () => {
+      expect(isOwnHost(host || null, names)).toBe(want);
+    });
+  }
+});
+
+describe("isLanPageRequest / isLocalHookRequest", () => {
+  const names = ownHostNames("plato.lan.example.org", ["192.168.7.11"]);
+  const H = (o: Record<string, string>) => new Headers(o);
+  // ip, headers, lanPage, localHook
+  const rows: Array<[string, string, Headers, boolean, boolean]> = [
+    ["local hook", "127.0.0.1", H({ host: "localhost:8770" }), true, true],
+    ["LAN browser by name", "192.168.7.30", H({ host: "plato.local:8770" }), true, false],
+    ["LAN browser by IP", "192.168.7.30", H({ host: "192.168.7.11:8770" }), true, false],
+    ["rebinding read from LAN", "192.168.7.30", H({ host: "attacker.example" }), false, false],
+    ["rebinding write on loopback", "127.0.0.1", H({ host: "attacker.example:8770" }), false, false],
+    ["loopback page POST (Origin)", "127.0.0.1", H({ host: "127.0.0.1:8770", origin: "http://evil.example" }), true, false],
+    ["loopback, own Origin still a browser", "127.0.0.1", H({ host: "localhost:8770", origin: "http://localhost:8770" }), true, false],
+    ["tunnel (cloudflared on loopback)", "127.0.0.1", H({ host: "localhost:8770", "cf-connecting-ip": "203.0.113.9" }), false, false],
+    ["no Host at all", "127.0.0.1", H({}), false, false],
+    ["public", "8.8.8.8", H({ host: "plato.local:8770" }), false, false],
+  ];
+  for (const [label, ip, headers, lanPage, localHook] of rows) {
+    test(`${label} → page=${lanPage} hook=${localHook}`, () => {
+      expect(isLanPageRequest(ip, headers, names)).toBe(lanPage);
+      expect(isLocalHookRequest(ip, headers, names)).toBe(localHook);
+    });
+  }
+});
+
+describe("bearerMatches", () => {
+  test("matches only the exact header", () => {
+    expect(bearerMatches("Bearer s3cret", "s3cret")).toBe(true);
+    expect(bearerMatches("Bearer s3cre", "s3cret")).toBe(false);
+    expect(bearerMatches("bearer s3cret", "s3cret")).toBe(false);
+    expect(bearerMatches(null, "s3cret")).toBe(false);
+  });
+  test("an empty configured token never matches (fail closed)", () => {
+    expect(bearerMatches("Bearer ", "")).toBe(false);
+    expect(bearerMatches("", "")).toBe(false);
+  });
+});
+
 // ── Integration: the real server, fake Qwen + fake audio-route ──
 
-describe("server integration", () => {
+interface Instance { base: string; port: number; logPath: string; stop: () => void }
+
+async function startServer(token: string | null): Promise<Instance> {
   const dir = tmp();
   const logPath = join(dir, "spoken.jsonl");
   const fakeRoute = join(dir, "audio-route");
-  let qwen: ReturnType<typeof Bun.serve>;
-  let proc: ReturnType<typeof Bun.spawn>;
-  let base = "";
-
-  beforeAll(async () => {
-    // audio-route: probes report idle, playback succeeds.
-    writeFileSync(fakeRoute, '#!/bin/sh\ncase "$1" in mic|others) echo idle;; play) exit 0;; esac\n');
-    chmodSync(fakeRoute, 0o755);
-    qwen = Bun.serve({
-      port: 0,
-      fetch(req) {
-        const u = new URL(req.url);
-        if (u.pathname === "/health") return Response.json({ status: "healthy" });
-        return new Response(new Uint8Array([82, 73, 70, 70]), { headers: { "Content-Type": "audio/wav" } });
-      },
-    });
-    const port = 20000 + Math.floor(Math.random() * 20000);
-    base = `http://127.0.0.1:${port}`;
-    proc = Bun.spawn(["bun", "run", join(import.meta.dir, "server.ts")], {
-      env: {
-        ...process.env,
-        DANTE_TTS_PORT: String(port),
-        QWEN_TTS_URL: `http://127.0.0.1:${qwen.port}`,
-        AUDIO_ROUTE_BIN: fakeRoute,
-        SPOKEN_LOG_PATH: logPath,
-        DANTE_TTS_TOKEN: "test-token",
-        DANTE_TTS_TEMP: join(dir, "wav"),
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    for (let i = 0; i < 100; i++) {
-      try {
-        if ((await fetch(`${base}/health`)).ok) return;
-      } catch {}
-      await Bun.sleep(50);
-    }
-    throw new Error("server did not start");
+  // audio-route: probes report idle, playback succeeds.
+  writeFileSync(fakeRoute, '#!/bin/sh\ncase "$1" in mic|others) echo idle;; play) exit 0;; esac\n');
+  chmodSync(fakeRoute, 0o755);
+  const qwen = Bun.serve({
+    port: 0,
+    fetch(req) {
+      if (new URL(req.url).pathname === "/health") return Response.json({ status: "healthy" });
+      return new Response(new Uint8Array([82, 73, 70, 70]), { headers: { "Content-Type": "audio/wav" } });
+    },
   });
-
-  afterAll(() => {
-    proc?.kill();
-    qwen?.stop(true);
-  });
-
-  async function waitFor<T>(fn: () => Promise<T | undefined>, ms = 3000): Promise<T> {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      const v = await fn();
-      if (v !== undefined) return v;
-      await Bun.sleep(25);
-    }
-    throw new Error("timed out");
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const env: Record<string, string> = {
+    ...(process.env as Record<string, string>),
+    DANTE_TTS_PORT: String(port),
+    QWEN_TTS_URL: `http://127.0.0.1:${qwen.port}`,
+    AUDIO_ROUTE_BIN: fakeRoute,
+    SPOKEN_LOG_PATH: logPath,
+    DANTE_TTS_TEMP: join(dir, "wav"),
+  };
+  delete env.DANTE_TTS_TOKEN;
+  if (token !== null) env.DANTE_TTS_TOKEN = token;
+  const proc = Bun.spawn(["bun", "run", join(import.meta.dir, "server.ts")], { env, stdout: "pipe", stderr: "pipe" });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 100; i++) {
+    try {
+      if ((await fetch(`${base}/health`)).ok) {
+        return { base, port, logPath, stop: () => { proc.kill(); qwen.stop(true); } };
+      }
+    } catch {}
+    await Bun.sleep(50);
   }
+  proc.kill();
+  qwen.stop(true);
+  throw new Error("server did not start");
+}
+
+async function waitFor<T>(fn: () => Promise<T | undefined>, ms = 3000): Promise<T> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = await fn();
+    if (v !== undefined) return v;
+    await Bun.sleep(25);
+  }
+  throw new Error("timed out");
+}
+
+const json = { "Content-Type": "application/json" };
+
+describe("server integration (token configured)", () => {
+  let s: Instance;
+  beforeAll(async () => { s = await startServer("test-token"); });
+  afterAll(() => s?.stop());
 
   test("a queued /notify line is logged with persona, host and outcome", async () => {
-    const r = await fetch(`${base}/notify`, {
+    const r = await fetch(`${s.base}/notify`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: json,
       body: JSON.stringify({ message: "integration hello", voice: "harmony", voice_id: "odyUrTN5HMVKujvVAgWW" }),
     });
     expect(r.status).toBe(200);
     const line = await waitFor(async () => {
-      const j = await (await fetch(`${base}/log`)).json();
+      const j = await (await fetch(`${s.base}/log`)).json();
       const l = j.lines.find((x: any) => x.text === "integration hello");
       return l?.outcome === "played" ? l : undefined;
     });
@@ -292,46 +384,71 @@ describe("server integration", () => {
       hostSource: "local",
       endpoint: "/notify",
     });
-    const disk = readFileSync(logPath, "utf-8");
-    expect(disk).toContain('"integration hello"');
+    expect(readFileSync(s.logPath, "utf-8")).toContain('"integration hello"');
   });
 
   test("/lines serves the page and /lines/stream starts with a snapshot", async () => {
-    const page = await fetch(`${base}/lines`);
+    const page = await fetch(`${s.base}/lines`);
     expect(page.status).toBe(200);
     expect(await page.text()).toContain('new EventSource("/lines/stream")');
     const ac = new AbortController();
-    const s = await fetch(`${base}/lines/stream`, { signal: ac.signal });
-    expect(s.headers.get("content-type")).toContain("text/event-stream");
-    const reader = s.body!.getReader();
-    const { value } = await reader.read();
+    const st = await fetch(`${s.base}/lines/stream`, { signal: ac.signal });
+    expect(st.headers.get("content-type")).toContain("text/event-stream");
+    const { value } = await st.body!.getReader().read();
     expect(new TextDecoder().decode(value)).toStartWith("event: snapshot\n");
     ac.abort();
   });
 
-  test("log routes refuse anything that came through a proxy or tunnel", async () => {
-    for (const path of ["/lines", "/lines/stream", "/log"]) {
-      const r = await fetch(`${base}${path}`, { headers: { "cf-connecting-ip": "203.0.113.9" } });
-      expect(r.status).toBe(403);
-    }
-  });
+  // Executed against the real server. The socket is always loopback here, so
+  // each row varies only what a browser or attacker controls.
+  const rows: Array<[string, string, string, Record<string, string>, number]> = [
+    // label,                                        method, path,          headers,                                                   want
+    ["read, own Host (control)",                     "GET",  "/log",         {},                                                        200],
+    ["read, Host localhost (control)",               "GET",  "/log",         { Host: "localhost:8770" },                                200],
+    ["read via tunnel header",                       "GET",  "/log",         { "cf-connecting-ip": "203.0.113.9" },                     403],
+    ["read /lines via tunnel header",                "GET",  "/lines",       { "cf-connecting-ip": "203.0.113.9" },                     403],
+    ["read /lines/stream via tunnel header",         "GET",  "/lines/stream",{ "cf-connecting-ip": "203.0.113.9" },                     403],
+    ["DNS rebinding read /log",                      "GET",  "/log",         { Host: "attacker.example" },                              403],
+    ["DNS rebinding read /lines",                    "GET",  "/lines",       { Host: "attacker.example:8770" },                         403],
+    ["DNS rebinding read /lines/stream",             "GET",  "/lines/stream",{ Host: "attacker.example" },                              403],
+    ["local hook write, no token (control)",         "POST", "/speak/queue", { ...json, Host: "localhost:8770" },                       200],
+    ["DNS rebinding write on loopback, no token",    "POST", "/speak/queue", { ...json, Host: "attacker.example:8770" },                401],
+    ["browser page write on loopback (Origin)",      "POST", "/speak/queue", { ...json, Origin: "http://evil.example" },                401],
+    ["page write with own-host Origin",              "POST", "/speak/queue", { ...json, Origin: "http://localhost:8770" },              401],
+    ["tunnel write, spoofed Host: localhost",        "POST", "/speak/queue", { ...json, Host: "localhost:8770", "x-forwarded-for": "198.51.100.7" }, 401],
+    ["token works for any caller (control)",         "POST", "/speak/queue", { ...json, Host: "attacker.example", Origin: "http://x", Authorization: "Bearer test-token" }, 200],
+    ["wrong token",                                  "POST", "/speak/queue", { ...json, Origin: "http://x", Authorization: "Bearer nope" }, 401],
+  ];
+  for (const [label, method, path, headers, want] of rows) {
+    test(`${label} → ${want}`, async () => {
+      const ac = new AbortController();
+      const r = await fetch(`${s.base}${path}`, {
+        method,
+        headers,
+        body: method === "POST" ? JSON.stringify({ text: label }) : undefined,
+        signal: ac.signal,
+      });
+      ac.abort(); // the stream route would otherwise stay open
+      expect(r.status).toBe(want);
+    });
+  }
+});
 
-  test("auth: a spoofed Host header no longer skips the token; real loopback still does", async () => {
-    const body = JSON.stringify({ text: "x" });
-    // Through a tunnel: arrives on loopback, but carries proxy headers.
-    const spoofed = await fetch(`${base}/speak/queue`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Host: "localhost:8770", "x-forwarded-for": "198.51.100.7" },
-      body,
+describe("server integration (NO token configured: fails closed)", () => {
+  let s: Instance;
+  beforeAll(async () => { s = await startServer(null); });
+  afterAll(() => s?.stop());
+
+  const rows: Array<[string, Record<string, string>, number]> = [
+    ["local hook still works (control)",    { ...json, Host: "localhost:8770" },                         200],
+    ["browser page (Origin)",               { ...json, Origin: "http://evil.example" },                  401],
+    ["proxied caller",                      { ...json, "x-forwarded-for": "198.51.100.7" },              401],
+    ["empty bearer does not match ''",      { ...json, Origin: "http://x", Authorization: "Bearer " },   401],
+  ];
+  for (const [label, headers, want] of rows) {
+    test(`${label} → ${want}`, async () => {
+      const r = await fetch(`${s.base}/speak/queue`, { method: "POST", headers, body: JSON.stringify({ text: label }) });
+      expect(r.status).toBe(want);
     });
-    expect(spoofed.status).toBe(401);
-    // Positive control: a genuinely local hook, no token, is still accepted.
-    const local = await fetch(`${base}/status`);
-    expect(local.status).toBe(200);
-    // And the token still works for proxied callers.
-    const withToken = await fetch(`${base}/status`, {
-      headers: { "x-forwarded-for": "198.51.100.7", Authorization: "Bearer test-token" },
-    });
-    expect(withToken.status).toBe(200);
-  });
+  }
 });

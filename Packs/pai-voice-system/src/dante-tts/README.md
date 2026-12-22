@@ -23,9 +23,13 @@ requested persona, voice, endpoint, text and outcome.
 Open **http://plato.local:8770/lines** on the home network.
 
 These three routes need no token (a browser can't send one) and are
-**LAN only**: they answer only when the caller's socket address is private and
+**LAN only**: they answer only when the caller's socket address is private,
 the request carries no proxy/tunnel header (`cf-connecting-ip`,
-`x-forwarded-for`, `forwarded`, …). Through any tunnel they return 403.
+`x-forwarded-for`, `forwarded`, …), **and** the `Host` is one of this
+machine's own names or addresses (`localhost`, `plato`, `plato.local`, its
+FQDN, its interface IPs). The Host check refuses DNS rebinding: a page on
+another site that rebinds its domain to plato's IP arrives with its own domain
+in `Host`. Anything else gets 403.
 
 - **Host** comes from the caller's socket address: loopback → this machine's
   name, otherwise reverse DNS (short name), otherwise the IP. `hostSource`
@@ -55,9 +59,18 @@ newest 50 are reloaded so the page isn't blank.
 | `GET /status`, `GET /voices` | token* | Queue state, call-mic state; voice names |
 | `GET /health` | none | Backend health and counters |
 
-\* `Authorization: Bearer $DANTE_TTS_TOKEN`. A request from this machine's own
-loopback address with no proxy headers needs no token. That is decided from
-the socket address, not the `Host` header, which any client can set.
+\* `Authorization: Bearer $DANTE_TTS_TOKEN`, compared in constant time. A
+**local hook** needs no token, and that requires all of:
+
+- a loopback socket address (not the `Host` header, which any client sets);
+- no proxy/tunnel headers (cloudflared also connects from loopback);
+- a `Host` that is one of this machine's own names (refuses DNS rebinding);
+- **no `Origin` header**. Hooks (bun, curl) send none; every browser POST
+  does, so a web page open on plato cannot use the exemption.
+
+**Fails closed:** with no token configured, only local hooks are accepted and
+every other caller gets 401. `start-with-secrets.sh` refuses to start without
+a token anyway.
 
 ## Environment
 

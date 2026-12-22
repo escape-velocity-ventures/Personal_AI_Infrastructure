@@ -20,7 +20,14 @@ requested persona, voice, endpoint, text and outcome.
 | `GET /lines/stream` | Server-sent events: `snapshot`, then `line` / `update` |
 | `GET /log` | The same lines as JSON |
 
-Open **http://plato.local:8770/lines** on the home network.
+Open **http://plato.lan.escape-velocity-ventures.org:8770/lines** (or
+`http://plato:8770/lines`) on the home network. Both resolve to plato's IPv4
+address.
+
+Don't use `plato.local` in a browser. It resolves to an IPv6 link-local
+address (`fe80::…`), which Chrome can't connect to: the page never loads.
+Measured from charybdis on 2026-12-22. curl and bun's fetch do handle that
+address, which is why the server-to-server forward above still works.
 
 These three routes need no token (a browser can't send one) and are
 **LAN only**: they answer only when the caller's socket address is private,

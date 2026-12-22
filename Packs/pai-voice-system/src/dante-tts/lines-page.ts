@@ -58,6 +58,19 @@ li.fresh { animation: fresh 1.6s ease-out; }
 .outcome.played { color: var(--ok); }
 .outcome.ducked, .outcome.fallback, .outcome.queued { color: var(--warn); }
 .outcome.suppressed, .outcome.dropped, .outcome.failed { color: var(--bad); }
+.outcome.muted { color: var(--muted); text-decoration: line-through; }
+.session { color: var(--muted); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mute { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; color: var(--ink); user-select: none; }
+.switch input { appearance: none; width: 34px; height: 20px; border-radius: 999px; background: var(--rule); position: relative; margin: 0; cursor: pointer; transition: background .15s; }
+.switch input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--panel); box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .15s; }
+.switch input:checked { background: var(--ok); }
+.switch input:checked::after { transform: translateX(14px); }
+.switch input:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.switch input:disabled { opacity: .5; }
+.mute select { font: inherit; font-size: 12px; color: var(--ink); background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 2px 4px; }
+#mutestate { color: var(--warn); }
+body.muted header { background: color-mix(in srgb, var(--warn) 14%, var(--bg)); }
 .outcome.speaking::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--live); margin-right: 5px; vertical-align: 1px; animation: pulse 1s infinite alternate; }
 @keyframes pulse { to { opacity: .25; } }
 .err { grid-column: 3 / -1; color: var(--bad); font-size: 12px; }
@@ -83,6 +96,16 @@ li.fresh { animation: fresh 1.6s ease-out; }
 <header>
   <h1>House voice</h1>
   <span class="sub">last ${capacity} lines through ${host}</span>
+  <span class="mute">
+    <label class="switch"><input type="checkbox" id="speaker" role="switch" disabled aria-describedby="mutestate"><span>House speaker</span></label>
+    <select id="dur" aria-label="When muting, resume playback after">
+      <option value="30">mute 30 min</option>
+      <option value="60" selected>mute 1 hour</option>
+      <option value="120">mute 2 hours</option>
+      <option value="">mute until turned back on</option>
+    </select>
+    <span id="mutestate" role="status"></span>
+  </span>
   <span class="status"><span class="dot" id="dot"></span><span id="conn">connecting</span></span>
 </header>
 <main id="scroller">
@@ -99,6 +122,39 @@ li.fresh { animation: fresh 1.6s ease-out; }
   const jump = document.getElementById("jump");
   const dot = document.getElementById("dot");
   const conn = document.getElementById("conn");
+  const speaker = document.getElementById("speaker");
+  const dur = document.getElementById("dur");
+  const mutestate = document.getElementById("mutestate");
+  const hm = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+
+  function showMute(s) {
+    speaker.checked = !s.muted;
+    speaker.disabled = false;
+    dur.hidden = !!s.muted;
+    document.body.classList.toggle("muted", !!s.muted);
+    mutestate.textContent = s.muted
+      ? (s.until ? "Muted, resumes " + hm.format(new Date(s.until)) : "Muted until turned back on")
+      : "";
+  }
+
+  speaker.addEventListener("change", async () => {
+    const muted = !speaker.checked;
+    const minutes = dur.value ? Number(dur.value) : undefined;
+    speaker.disabled = true;
+    try {
+      const r = await fetch("/mute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(minutes ? { muted, minutes } : { muted }),
+      });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      showMute(await r.json());
+    } catch (err) {
+      speaker.checked = muted; // revert
+      speaker.disabled = false;
+      mutestate.textContent = "Could not change: " + err.message;
+    }
+  });
   const rows = new Map();
 
   const KNOWN = { aurelia: 38, tinkerbelle: 142, cybill: 275, grok: 210, "grok-bot": 210, benjamin: 15 };
@@ -139,10 +195,20 @@ li.fresh { animation: fresh 1.6s ease-out; }
     h.className = "host";
     h.textContent = line.host;
     h.title = line.ip + " (" + line.hostSource + ") via " + line.endpoint;
-    who.append(p, h);
+    who.append(p);
+    if (line.session) {
+      const s = document.createElement("span");
+      s.className = "session";
+      s.textContent = "#" + line.session;
+      const agent = line.persona.charAt(0).toUpperCase() + line.persona.slice(1);
+      s.title = 'tb-voice dispatch "' + agent + " at " + line.host + "#" + line.session + ', …"';
+      who.append(s);
+    }
+    who.append(h);
     const text = document.createElement("span");
     text.className = "text";
     text.textContent = line.text;
+    if (line.spoken) text.title = "Spoken as: " + line.spoken;
     const o = document.createElement("span");
     o.className = "outcome " + line.outcome;
     o.textContent = line.outcome;
@@ -198,6 +264,7 @@ li.fresh { animation: fresh 1.6s ease-out; }
     es.addEventListener("snapshot", (e) => snapshot(JSON.parse(e.data)));
     es.addEventListener("line", (e) => add(JSON.parse(e.data), true));
     es.addEventListener("update", (e) => update(JSON.parse(e.data)));
+    es.addEventListener("mute", (e) => showMute(JSON.parse(e.data)));
   }
   connect();
 })();

@@ -25,10 +25,11 @@ export type Outcome =
   | "fallback"   // routed playback failed; afplay on the default output succeeded
   | "suppressed" // deliberately not played (call in progress, unsafe sink)
   | "dropped"    // removed from the queue before it was spoken
+  | "muted"      // house playback was muted: logged, never synthesised/played
   | "failed";    // synthesis or playback failed
 
 export const FINAL_OUTCOMES: ReadonlySet<Outcome> = new Set([
-  "played", "ducked", "fallback", "suppressed", "dropped", "failed",
+  "played", "ducked", "fallback", "suppressed", "dropped", "muted", "failed",
 ]);
 
 export interface SpokenLine {
@@ -47,10 +48,24 @@ export interface SpokenLine {
   ip: string;
   /** The identity the caller asked for, before voice mapping. */
   persona: string;
+  /**
+   * The sending session's tb-voice address (TB_VOICE_SESSION, else the tmux
+   * pane id, e.g. "%3"), when the sender supplied one. Distinguishes several
+   * live sessions of one persona on one host: `tb-voice dispatch
+   * "<Persona>#<session>, …"` reaches exactly this one.
+   */
+  session?: string;
   /** The voice actually used. */
   voice: string;
   endpoint: string;
+  /**
+   * What the agent said: the sender's `original` when supplied (before the
+   * hook's prosody markers and the pronunciation dictionary), else the
+   * payload as received.
+   */
   text: string;
+  /** The payload actually handed to TTS, when it differs from `text`. */
+  spoken?: string;
   outcome: Outcome;
   error?: string;
 }
@@ -187,6 +202,24 @@ export function isLanPageRequest(ip: string, headers: Headers, names: Set<string
  * no Origin; every browser POST does, so a web page open on this machine
  * cannot use the loopback exemption.
  */
+/**
+ * The log page itself making a request: a LAN page request whose Origin is
+ * exactly this page's own origin (scheme + host + port). A cross-site page
+ * cannot forge Origin, and a DNS-rebinding page fails isOwnHost first.
+ */
+export function isSameOriginPageRequest(ip: string, headers: Headers, names: Set<string>): boolean {
+  if (!isLanPageRequest(ip, headers, names)) return false;
+  const origin = headers.get("origin");
+  const host = (headers.get("host") || "").toLowerCase();
+  if (!origin || !host) return false;
+  try {
+    const u = new URL(origin);
+    return u.protocol === "http:" && u.host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
 export function isLocalHookRequest(ip: string, headers: Headers, names: Set<string>): boolean {
   return isLoopback(ip) && isLanPageRequest(ip, headers, names) && !headers.has("origin");
 }
@@ -210,6 +243,33 @@ const PERSONA_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
  * default one. `voice_id` is deliberately excluded: it carries ElevenLabs
  * UUIDs, not names.
  */
+const SESSION_RE = /^[A-Za-z0-9%][A-Za-z0-9%#@._:-]{0,63}$/;
+
+/**
+ * The sender's tb-voice session address (`session` field), or undefined.
+ * Pane ids look like "%3"; TB_VOICE_SESSION may be any short token.
+ */
+export function requestedSession(body: unknown): string | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const v = (body as Record<string, unknown>).session;
+  if (typeof v !== "string") return undefined;
+  const s = v.trim();
+  return SESSION_RE.test(s) ? s : undefined;
+}
+
+/**
+ * The sender's untransformed message (`original` field), or undefined.
+ * Display only: it is never spoken, so it is length-capped, not sanitised
+ * (the page renders it with textContent).
+ */
+export function requestedOriginal(body: unknown, maxLength = 5000): string | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const v = (body as Record<string, unknown>).original;
+  if (typeof v !== "string") return undefined;
+  const s = v.trim();
+  return s && s.length <= maxLength ? s : undefined;
+}
+
 export function requestedPersona(body: unknown): string {
   if (!body || typeof body !== "object") return "unknown";
   const b = body as Record<string, unknown>;
@@ -424,12 +484,21 @@ export function sseFrame(event: string, data: unknown): Uint8Array {
  * A comment line every `heartbeatMs` keeps idle proxies and timers from
  * closing it.
  */
-export function sseResponse(log: SpokenLog, heartbeatMs = 15_000): Response {
+export interface SseExtra<T> {
+  event: string;
+  current: () => T;
+  subscribe: (fn: (v: T) => void) => () => void;
+}
+
+export function sseResponse(log: SpokenLog, heartbeatMs = 15_000, extra?: SseExtra<unknown>): Response {
   let unsubscribe: (() => void) | null = null;
+  let unsubscribeExtra: (() => void) | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   const cleanup = () => {
     unsubscribe?.();
     unsubscribe = null;
+    unsubscribeExtra?.();
+    unsubscribeExtra = null;
     if (timer) clearInterval(timer);
     timer = null;
   };
@@ -444,6 +513,10 @@ export function sseResponse(log: SpokenLog, heartbeatMs = 15_000): Response {
       };
       send(sseFrame("snapshot", log.recent()));
       unsubscribe = log.subscribe((e) => send(sseFrame(e.type, e.line)));
+      if (extra) {
+        send(sseFrame(extra.event, extra.current()));
+        unsubscribeExtra = extra.subscribe((v) => send(sseFrame(extra.event, v)));
+      }
       timer = setInterval(() => send(encoder.encode(": keepalive\n\n")), heartbeatMs);
     },
     cancel: cleanup,

@@ -92,6 +92,8 @@ async function speakViaDante(
   text: string,
   voice: string,
   speed: number = 1.0,
+  session: string | null = null,
+  original: string | null = null,
 ): Promise<void> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DANTE_TTS_TIMEOUT);
@@ -107,7 +109,15 @@ async function speakViaDante(
     const response = await fetch(`${DANTE_TTS_URL}/speak`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ text, voice, speed, host: hostname() }),
+      // `session` is the sender's tb-voice address (pane id), passed through
+      // from the hook so the log can tell same-persona sessions apart.
+      // `original` is the message before this server's sanitising and
+      // pronunciation pass, so the log shows what the agent said.
+      body: JSON.stringify({
+        text, voice, speed, host: hostname(),
+        ...(session ? { session } : {}),
+        ...(original ? { original } : {}),
+      }),
       signal: controller.signal,
     });
 
@@ -511,7 +521,9 @@ async function sendNotification(
   voiceEnabled = true,
   voiceId: string | null = null,
   requestProsody?: Partial<ProsodySettings>,
-  persona: string | null = null
+  persona: string | null = null,
+  session: string | null = null,
+  original: string | null = null,
 ) {
   // Validate and sanitize inputs
   const titleValidation = validateInput(title);
@@ -570,7 +582,7 @@ async function sendNotification(
     if (!played && qwen3Voice && TTS_BACKEND !== 'elevenlabs') {
       try {
         console.log(`[Tier 1] Dante TTS: voice=${qwen3Voice}, speed=${speed}`);
-        await speakViaDante(spokenMessage, qwen3Voice, speed);
+        await speakViaDante(spokenMessage, qwen3Voice, speed, session, original ?? message);
         played = true;
         console.log(`[Tier 1] Success — Dante TTS (remote playback)`);
       } catch (err: any) {
@@ -706,6 +718,10 @@ const server = serve({
         const voiceEnabled = data.voice_enabled !== false;
         const voiceId = data.voice_id || data.voice_name || null; // Support both voice_id and voice_name
         const persona = typeof data.voice === 'string' ? data.voice : null; // Persona name (authoritative for Qwen3 routing)
+        // tb-voice session address (pane id); plato validates and displays it.
+        const session = typeof data.session === 'string' && data.session.length <= 64 ? data.session : null;
+        // The hook's untransformed text; plato shows it instead of the TTS payload.
+        const original = typeof data.original === 'string' && data.original.length <= 5000 ? data.original : null;
 
         // Accept prosody settings directly in request (for custom agents)
         // Also accept volume at top level for convenience
@@ -721,7 +737,7 @@ const server = serve({
 
         console.log(`Notification: "${title}" - "${message}" (voice: ${voiceEnabled}, voiceId: ${voiceId || DEFAULT_VOICE_ID})`);
 
-        await sendNotification(title, message, voiceEnabled, voiceId, voiceSettings, persona);
+        await sendNotification(title, message, voiceEnabled, voiceId, voiceSettings, persona, session, original);
 
         return new Response(
           JSON.stringify({ status: "success", message: "Notification sent" }),

@@ -651,13 +651,32 @@ function checkRateLimit(ip: string): boolean {
   return true;
 }
 
+// Loopback only by default. This server has no auth and relays to plato's
+// house TTS WITH the Dante token, so listening on the LAN made every host an
+// open relay onto the house speakers (TinkerBelle-config-jqstp). Its only
+// callers are this machine's own hooks (http://localhost:<PORT>).
+const BIND = process.env.VOICE_SERVER_BIND || '127.0.0.1';
+
 // Start HTTP server
 const server = serve({
+  hostname: BIND,
   port: PORT,
-  async fetch(req) {
+  async fetch(req, srv) {
     const url = new URL(req.url);
 
-    const clientIp = req.headers.get('x-forwarded-for') || 'localhost';
+    // Hooks (bun fetch, curl) never send Origin; every browser POST does. A
+    // web page open on this machine could otherwise POST text/plain to
+    // 127.0.0.1 without a preflight (the body is still parsed as JSON) and
+    // speak through the relay. Refuse anything a browser sent.
+    if (req.headers.has('origin')) {
+      return new Response(
+        JSON.stringify({ status: "error", message: "Browser requests are not accepted" }),
+        { headers: { "Content-Type": "application/json" }, status: 403 }
+      );
+    }
+
+    // The socket address, not a client-chosen header.
+    const clientIp = srv.requestIP(req)?.address || 'unknown';
 
     const corsHeaders = {
       "Access-Control-Allow-Origin": "http://localhost",
@@ -786,7 +805,7 @@ const server = serve({
   },
 });
 
-console.log(`Voice Server running on port ${PORT}`);
+console.log(`Voice Server running on ${BIND}:${PORT}`);
 console.log(`TTS backend: ${TTS_BACKEND}`);
 console.log(`TTS cascade: dante-tts → local-qwen3 → elevenlabs → macos-say`);
 console.log(`Dante TTS: ${DANTE_TTS_URL}`);

@@ -37,4 +37,7 @@ DANTE_TTS_TOKEN="$("$SCRIPT_DIR/resolve-secret-cached.sh" dante "$CACHE_DIR/dant
   || echo "start-with-secrets: no Dante credential (live or cached) — starting without that tier" >&2
 export DANTE_TTS_TOKEN
 
-exec /Users/benjamin/.bun/bin/bun run "$SCRIPT_DIR/server.ts"
+# Found via the PATH above: ~/.bun/bin on hosts installed with bun's own
+# installer, /opt/homebrew/bin where bun came from Homebrew (charybdis).
+BUN="$(command -v bun)" || { echo "start-with-secrets: bun not found on PATH ($PATH)" >&2; exit 1; }
+exec "$BUN" run "$SCRIPT_DIR/server.ts"

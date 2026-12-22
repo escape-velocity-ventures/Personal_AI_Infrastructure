@@ -25,6 +25,7 @@
  */
 
 import { linesPage } from "./lines-page";
+import { MuteState } from "./mute";
 import {
   HostResolver,
   SpokenLog,
@@ -32,8 +33,11 @@ import {
   declaredHost,
   isLanPageRequest,
   isLocalHookRequest,
+  isSameOriginPageRequest,
   ownHostNames,
   requestedPersona,
+  requestedSession,
+  requestedOriginal,
   shortHost,
   sseResponse,
   type Outcome,
@@ -70,6 +74,9 @@ const CALL_OMIT_DEVICES = ["USB PnP Audio Device", "Multichannel Out"];
 const SPOKEN_LOG_PATH = process.env.SPOKEN_LOG_PATH
   || `${process.env.HOME || "/tmp"}/Library/Logs/dante-tts/spoken-lines.jsonl`;
 const SPOKEN_LOG_CAPACITY = Math.max(1, parseInt(process.env.SPOKEN_LOG_CAPACITY || "50") || 50);
+// Mute state survives a restart (a call may outlast a gateway restart).
+const MUTE_STATE_PATH = process.env.MUTE_STATE_PATH
+  || `${SPOKEN_LOG_PATH.replace(/\/[^/]*$/, "")}/mute.json`;
 
 // ── Voice mapping ───────────────────────────────────────────────
 // Map agent names to Qwen3 voices. Falls back to DEFAULT_VOICE.
@@ -118,6 +125,19 @@ let qwenHealthy = false;
 const spokenLog = new SpokenLog({ path: SPOKEN_LOG_PATH, capacity: SPOKEN_LOG_CAPACITY });
 const seeded = spokenLog.seed();
 const hostResolver = new HostResolver();
+const mute = new MuteState(MUTE_STATE_PATH);
+
+// The player process for the line being played now, so muting can stop it.
+let activePlayer: { kill(): void } | null = null;
+let interruptedByMute = false;
+mute.subscribe((s) => {
+  if (s.muted && activePlayer) {
+    interruptedByMute = true;
+    try {
+      activePlayer.kill();
+    } catch {}
+  }
+});
 
 /** Record a line the moment it is accepted, attributed to its sender. */
 async function beginLine(
@@ -129,14 +149,18 @@ async function beginLine(
   outcome: "queued" | "speaking",
 ): Promise<SpokenLine> {
   const { host, source } = await hostResolver.resolve(ip, declaredHost(body));
+  // Show what the agent said, not the rewritten TTS payload.
+  const original = requestedOriginal(body, MAX_TEXT_LENGTH);
   return spokenLog.begin({
+    ...(original && original !== text ? { spoken: text } : {}),
     host,
     hostSource: source,
     ip,
     persona: requestedPersona(body),
+    session: requestedSession(body),
     voice,
     endpoint,
-    text,
+    text: original ?? text,
     outcome,
   });
 }
@@ -249,8 +273,40 @@ function otherOutput(): { busy: boolean; detail: string } {
 // ── Playback ────────────────────────────────────────────────────
 
 interface PlayResult {
-  outcome: Extract<Outcome, "played" | "ducked" | "fallback" | "suppressed" | "failed">;
+  outcome: Extract<Outcome, "played" | "ducked" | "fallback" | "suppressed" | "muted" | "failed">;
   error?: string;
+}
+
+/** Run one player process; returns its exit code, or "muted" if mute stopped it. */
+async function runPlayer(argv: string[]): Promise<{ code: number; err: string } | "muted"> {
+  interruptedByMute = false;
+  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
+  activePlayer = proc;
+  try {
+    const code = await proc.exited;
+    const err = (await new Response(proc.stderr).text()).trim();
+    if (interruptedByMute) return "muted";
+    return { code, err };
+  } finally {
+    activePlayer = null;
+    interruptedByMute = false;
+  }
+}
+
+/**
+ * Speak one line unless the house is muted. Checked before synthesis and
+ * again before playback, so a mute that lands mid-synthesis still wins.
+ */
+async function speakLine(text: string, voice: string): Promise<PlayResult> {
+  if (mute.isMuted()) return { outcome: "muted" };
+  const filepath = await synthesize(text, voice);
+  if (mute.isMuted()) {
+    try {
+      fs.unlinkSync(filepath);
+    } catch {}
+    return { outcome: "muted" };
+  }
+  return playFile(filepath);
 }
 
 async function playFile(filepath: string): Promise<PlayResult> {
@@ -271,12 +327,9 @@ async function playFile(filepath: string): Promise<PlayResult> {
       `[TTS] Call mic in use (${call.detail}); ${CALL_DANTE_DEVICE} at ${CALL_DUCK_VOLUME}; USB PnP Audio Device omitted`
     );
     try {
-      const proc = Bun.spawn(
-        [AUDIO_ROUTE, "play", filepath, CALL_DANTE_DEVICE, String(CALL_DUCK_VOLUME)],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      const code = await proc.exited;
-      const errText = (await new Response(proc.stderr).text()).trim();
+      const r = await runPlayer([AUDIO_ROUTE, "play", filepath, CALL_DANTE_DEVICE, String(CALL_DUCK_VOLUME)]);
+      if (r === "muted") return { outcome: "muted", error: "stopped by mute" };
+      const { code, err: errText } = r;
       if (errText) console.log(`[TTS] ${errText}`);
       if (code !== 0) {
         console.warn(
@@ -298,17 +351,18 @@ async function playFile(filepath: string): Promise<PlayResult> {
     `[TTS] ${DANTE_OUTPUT_DEVICE} at full gain; speech ducks under the line`
   );
   try {
-    const proc = Bun.spawn(
-      [AUDIO_ROUTE, "play", filepath, DANTE_OUTPUT_DEVICE, "1"],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const code = await proc.exited;
-    const errText = (await new Response(proc.stderr).text()).trim();
+    const r = await runPlayer([AUDIO_ROUTE, "play", filepath, DANTE_OUTPUT_DEVICE, "1"]);
+    // Must come before the fallback: a killed player exits non-zero, and
+    // afplay would otherwise replay the line the user just muted.
+    if (r === "muted") return { outcome: "muted", error: "stopped by mute" };
+    const { code, err: errText } = r;
     if (errText) console.log(`[TTS] ${errText}`);
     if (code !== 0) {
       console.warn(`[TTS] Routed playback failed (${code}); afplay on the current output`);
-      const fallback = Bun.spawn(["afplay", filepath], { stdout: "pipe", stderr: "pipe" });
-      const fbCode = await fallback.exited;
+      if (mute.isMuted()) return { outcome: "muted" };
+      const fb = await runPlayer(["afplay", filepath]);
+      if (fb === "muted") return { outcome: "muted", error: "stopped by mute" };
+      const fbCode = fb.code;
       if (fbCode !== 0) {
         return { outcome: "failed", error: `audio-route exit ${code}, afplay exit ${fbCode}` };
       }
@@ -334,10 +388,9 @@ async function processQueue(): Promise<void> {
       `[TTS] Playing: "${currentItem.text.substring(0, 60)}..." (voice: ${currentItem.voice}, persona: ${line.persona}, host: ${line.host})`
     );
     spokenLog.start(line);
-    const filepath = await synthesize(currentItem.text, currentItem.voice);
-    const result = await playFile(filepath);
+    const result = await speakLine(currentItem.text, currentItem.voice);
     spokenLog.finish(line, result.outcome, result.error);
-    totalPlayed++;
+    if (result.outcome !== "muted") totalPlayed++;
   } catch (error) {
     console.error(`[TTS] Playback error: ${error}`);
     spokenLog.finish(line, "failed", errText(error));
@@ -424,9 +477,40 @@ Bun.serve({
         // An event stream is idle between lines; don't let the server's idle
         // timer close it (the stream also sends a keepalive comment).
         (server as any).timeout?.(req, 0);
-        return sseResponse(spokenLog);
+        return sseResponse(spokenLog, 15_000, {
+          event: "mute",
+          current: () => mute.snapshot(),
+          subscribe: (fn) => mute.subscribe(fn),
+        });
       }
-      return Response.json({ capacity: SPOKEN_LOG_CAPACITY, lines: spokenLog.recent() });
+      return Response.json({ capacity: SPOKEN_LOG_CAPACITY, muted: mute.snapshot(), lines: spokenLog.recent() });
+    }
+
+    // Mute house playback. The page may toggle it (same-origin LAN request);
+    // a local hook or a token holder may too. GET follows the read-route rule.
+    if (url.pathname === "/mute") {
+      const names = ownNames();
+      if (req.method === "GET") {
+        if (!isLanPageRequest(ip, req.headers, names) && !checkAuth(req, ip)) {
+          return Response.json({ error: "LAN only, addressed to this host" }, { status: 403 });
+        }
+        return Response.json(mute.snapshot());
+      }
+      if (req.method === "POST") {
+        const page = isSameOriginPageRequest(ip, req.headers, names);
+        if (!page && !checkAuth(req, ip)) {
+          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        }
+        const body = await req.json().catch(() => null);
+        if (!body || typeof body.muted !== "boolean") {
+          return Response.json({ error: "body must be {muted: boolean, minutes?: number}" }, { status: 400 });
+        }
+        const by = page ? "page" : isLocalHookRequest(ip, req.headers, names) ? "local" : "token";
+        const s = mute.set(body.muted, typeof body.minutes === "number" ? body.minutes : undefined, by);
+        console.log(`[TTS] ${s.muted ? `MUTED${s.until ? ` until ${s.until}` : ""}` : "unmuted"} (by ${by})`);
+        return Response.json(s);
+      }
+      return Response.json({ error: "Method Not Allowed" }, { status: 405 });
     }
 
     // Health check
@@ -440,6 +524,7 @@ Bun.serve({
         playing: isPlaying,
         queueDepth: playQueue.length,
         totalPlayed,
+        muted: mute.isMuted(),
       });
     }
 
@@ -468,6 +553,7 @@ Bun.serve({
           priority: q.priority,
         })),
         totalPlayed,
+        mute: mute.snapshot(),
         callMic: callMic(),
         otherOutput: otherOutput(),
         callDuckVolume: CALL_DUCK_VOLUME,
@@ -503,16 +589,16 @@ Bun.serve({
       const voice = resolveVoice(body.voice, body.agent);
       const line = await beginLine(ip, "/speak", body, body.text, voice, "speaking");
       try {
-        const filepath = await synthesize(body.text, voice);
-        const result = await playFile(filepath);
+        const result = await speakLine(body.text, voice);
         spokenLog.finish(line, result.outcome, result.error);
-        totalPlayed++;
+        if (result.outcome !== "muted") totalPlayed++;
 
         return Response.json({
           ok: true,
           text: body.text,
           voice,
           agent: body.agent,
+          outcome: result.outcome,
         });
       } catch (error) {
         spokenLog.finish(line, "failed", errText(error));
@@ -613,10 +699,9 @@ Bun.serve({
 
       const line = await beginLine(ip, "/notify", body, text, voice, "speaking");
       try {
-        const filepath = await synthesize(text, voice);
-        const result = await playFile(filepath);
+        const result = await speakLine(text, voice);
         spokenLog.finish(line, result.outcome, result.error);
-        totalPlayed++;
+        if (result.outcome !== "muted") totalPlayed++;
         return Response.json({
           status: "success",
           message: "Notification spoken",
@@ -702,6 +787,8 @@ Bun.serve({
   console.log(`   Temp: ${TEMP_DIR}`);
   console.log(`   Dante output device: ${DANTE_OUTPUT_DEVICE}`);
   console.log(`   Spoken-line log: ${SPOKEN_LOG_PATH} (${seeded} restored; page at /lines, LAN only)`);
+  const m = mute.snapshot();
+  console.log(`   Mute: ${m.muted ? `MUTED since ${m.since}${m.until ? `, resumes ${m.until}` : ""}` : "off"} (${MUTE_STATE_PATH})`);
   console.log(`   Call duck: ${CALL_DUCK_VOLUME} on ${CALL_DANTE_DEVICE}; omits USB PnP Audio Device`);
   console.log(`   Speech ducks TTS to 0.05 while someone is talking`);
   console.log(

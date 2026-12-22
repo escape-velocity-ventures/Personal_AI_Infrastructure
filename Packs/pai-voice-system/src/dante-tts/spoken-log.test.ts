@@ -11,14 +11,18 @@ import {
   isLocalHookRequest,
   isOwnHost,
   ownHostNames,
+  isSameOriginPageRequest,
   parseHostHeader,
   isLanDirect,
   isLoopback,
   isPrivateLan,
   normalizeIp,
   requestedPersona,
+  requestedSession,
+  requestedOriginal,
   shortHost,
 } from "./spoken-log";
+import { MuteState } from "./mute";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "spoken-log-"));
 
@@ -307,19 +311,45 @@ describe("bearerMatches", () => {
 
 // ── Integration: the real server, fake Qwen + fake audio-route ──
 
-interface Instance { base: string; port: number; logPath: string; stop: () => void }
+interface Instance {
+  base: string;
+  port: number;
+  logPath: string;
+  /** Every player invocation, one line each: "play" or "afplay". */
+  calls: () => string[];
+  /** Synthesis requests the fake Qwen backend has received. */
+  synths: () => number;
+  stop: () => void;
+}
 
-async function startServer(token: string | null): Promise<Instance> {
+interface StartOpts {
+  /** How long a fake `audio-route play` lasts (seconds). */
+  playSeconds?: number;
+  /** Reuse a mute state file (to test persistence across restarts). */
+  muteStatePath?: string;
+}
+
+async function startServer(token: string | null, opts: StartOpts = {}): Promise<Instance> {
   const dir = tmp();
   const logPath = join(dir, "spoken.jsonl");
+  const callsPath = join(dir, "calls.log");
+  const bin = join(dir, "bin");
+  require("fs").mkdirSync(bin);
   const fakeRoute = join(dir, "audio-route");
-  // audio-route: probes report idle, playback succeeds.
-  writeFileSync(fakeRoute, '#!/bin/sh\ncase "$1" in mic|others) echo idle;; play) exit 0;; esac\n');
+  // audio-route: probes report idle; play records the call, then lasts
+  // playSeconds (exec, so killing the player kills the sleep too).
+  writeFileSync(fakeRoute,
+    `#!/bin/sh\ncase "$1" in mic|others) echo idle;; play) echo play >> '${callsPath}'; exec sleep ${opts.playSeconds ?? 0};; esac\n`);
   chmodSync(fakeRoute, 0o755);
+  // A fake afplay first on PATH: the fallback must never play a muted line.
+  writeFileSync(join(bin, "afplay"), `#!/bin/sh\necho afplay >> '${callsPath}'\nexit 0\n`);
+  chmodSync(join(bin, "afplay"), 0o755);
+  let synthCount = 0;
   const qwen = Bun.serve({
     port: 0,
     fetch(req) {
       if (new URL(req.url).pathname === "/health") return Response.json({ status: "healthy" });
+      synthCount++;
       return new Response(new Uint8Array([82, 73, 70, 70]), { headers: { "Content-Type": "audio/wav" } });
     },
   });
@@ -330,7 +360,9 @@ async function startServer(token: string | null): Promise<Instance> {
     QWEN_TTS_URL: `http://127.0.0.1:${qwen.port}`,
     AUDIO_ROUTE_BIN: fakeRoute,
     SPOKEN_LOG_PATH: logPath,
+    MUTE_STATE_PATH: opts.muteStatePath ?? join(dir, "mute.json"),
     DANTE_TTS_TEMP: join(dir, "wav"),
+    PATH: `${bin}:${process.env.PATH ?? ""}`,
   };
   delete env.DANTE_TTS_TOKEN;
   if (token !== null) env.DANTE_TTS_TOKEN = token;
@@ -339,7 +371,8 @@ async function startServer(token: string | null): Promise<Instance> {
   for (let i = 0; i < 100; i++) {
     try {
       if ((await fetch(`${base}/health`)).ok) {
-        return { base, port, logPath, stop: () => { proc.kill(); qwen.stop(true); } };
+        const calls = () => (existsSync(callsPath) ? readFileSync(callsPath, "utf-8").split("\n").filter(Boolean) : []);
+        return { base, port, logPath, calls, synths: () => synthCount, stop: () => { proc.kill(); qwen.stop(true); } };
       }
     } catch {}
     await Bun.sleep(50);
@@ -451,4 +484,275 @@ describe("server integration (NO token configured: fails closed)", () => {
       expect(r.status).toBe(want);
     });
   }
+});
+
+// ── Session field ───────────────────────────────────────────────
+
+describe("requestedSession", () => {
+  const rows: Array<[unknown, string | undefined]> = [
+    [{ session: "%3" }, "%3"],
+    [{ session: " %12 " }, "%12"],
+    [{ session: "aurelia-pai" }, "aurelia-pai"],
+    [{ session: "harmony" }, "harmony"],
+    [{ session: "" }, undefined],
+    [{ session: "<b>x</b>" }, undefined],
+    [{ session: "a b" }, undefined],
+    [{ session: "x".repeat(65) }, undefined],
+    [{ session: 3 }, undefined],
+    [{}, undefined],
+    [null, undefined],
+  ];
+  for (const [body, want] of rows) {
+    test(`${JSON.stringify(body)?.slice(0, 40)} → ${want}`, () => {
+      expect(requestedSession(body)).toBe(want);
+    });
+  }
+});
+
+// ── Same-origin page request (the mute switch) ──────────────────
+
+describe("isSameOriginPageRequest", () => {
+  const names = ownHostNames("plato.lan.example.org", ["192.168.7.21"]);
+  const H = (o: Record<string, string>) => new Headers(o);
+  const rows: Array<[string, string, Headers, boolean]> = [
+    ["page by name", "192.168.7.30", H({ host: "plato:8770", origin: "http://plato:8770" }), true],
+    ["page by IP", "192.168.7.30", H({ host: "192.168.7.21:8770", origin: "http://192.168.7.21:8770" }), true],
+    ["no Origin (curl)", "192.168.7.30", H({ host: "plato:8770" }), false],
+    ["cross-site page", "192.168.7.30", H({ host: "plato:8770", origin: "http://evil.example" }), false],
+    ["same host, other port", "192.168.7.30", H({ host: "plato:8770", origin: "http://plato:9000" }), false],
+    ["https origin", "192.168.7.30", H({ host: "plato:8770", origin: "https://plato:8770" }), false],
+    ["DNS rebinding", "192.168.7.30", H({ host: "evil.example:8770", origin: "http://evil.example:8770" }), false],
+    ["via tunnel", "127.0.0.1", H({ host: "plato:8770", origin: "http://plato:8770", "cf-connecting-ip": "203.0.113.9" }), false],
+    ["opaque origin", "192.168.7.30", H({ host: "plato:8770", origin: "null" }), false],
+  ];
+  for (const [label, ip, headers, want] of rows) {
+    test(`${label} → ${want}`, () => {
+      expect(isSameOriginPageRequest(ip, headers, names)).toBe(want);
+    });
+  }
+});
+
+// ── MuteState ───────────────────────────────────────────────────
+
+describe("MuteState", () => {
+  test("mute, unmute, and persistence across instances", () => {
+    const p = join(tmp(), "mute.json");
+    const a = new MuteState(p);
+    expect(a.isMuted()).toBe(false);
+    a.set(true, undefined, "page");
+    expect(a.snapshot()).toMatchObject({ muted: true, by: "page" });
+    expect(a.snapshot().until).toBeUndefined();
+    const b = new MuteState(p);         // a restart
+    expect(b.isMuted()).toBe(true);
+    b.set(false);
+    expect(new MuteState(p).isMuted()).toBe(false);
+  });
+
+  test("an expiry resumes playback on its own (clock-driven)", () => {
+    let t = Date.parse("2026-12-22T19:00:00Z");
+    const m = new MuteState(join(tmp(), "mute.json"), () => new Date(t));
+    m.set(true, 30);
+    expect(m.snapshot().until).toBe("2026-12-22T19:30:00.000Z");
+    t += 29 * 60_000;
+    expect(m.isMuted()).toBe(true);
+    t += 2 * 60_000;
+    expect(m.isMuted()).toBe(false);
+  });
+
+  test("an expired mute on disk loads as unmuted", () => {
+    const p = join(tmp(), "mute.json");
+    writeFileSync(p, JSON.stringify({ muted: true, since: "2026-01-01T00:00:00Z", until: "2026-01-01T01:00:00Z" }));
+    expect(new MuteState(p).isMuted()).toBe(false);
+  });
+
+  test("a corrupt state file starts unmuted rather than silencing the house", () => {
+    const p = join(tmp(), "mute.json");
+    writeFileSync(p, "{not json");
+    expect(new MuteState(p).isMuted()).toBe(false);
+  });
+
+  test("minutes: clamped to 24h; nonsense means until turned off", () => {
+    let t = Date.parse("2026-12-22T00:00:00Z");
+    const m = new MuteState(join(tmp(), "mute.json"), () => new Date(t));
+    expect(m.set(true, 10_000).until).toBe("2026-12-23T00:00:00.000Z");
+    for (const bad of [0, -5, NaN, Infinity]) {
+      expect(m.set(true, bad).until).toBeUndefined();
+    }
+  });
+
+  test("subscribers hear every change; re-muting keeps the original start", () => {
+    let t = Date.parse("2026-12-22T00:00:00Z");
+    const m = new MuteState(join(tmp(), "mute.json"), () => new Date(t));
+    const seen: boolean[] = [];
+    m.subscribe((s) => seen.push(s.muted));
+    m.set(true);
+    const since = m.snapshot().since;
+    t += 60_000;
+    m.set(true, 30);
+    expect(m.snapshot().since).toBe(since);
+    m.set(false);
+    expect(seen).toEqual([true, true, false]);
+  });
+});
+
+// ── Integration: mute + session against the real server ─────────
+
+describe("server integration: mute and session", () => {
+  let s: Instance;
+  const mutePath = join(tmp(), "mute.json");
+  beforeAll(async () => { s = await startServer("test-token", { playSeconds: 4, muteStatePath: mutePath }); });
+  afterAll(() => s?.stop());
+
+  const logLine = async (text: string) => {
+    const j = await (await fetch(`${s.base}/log`)).json();
+    return j.lines.find((x: any) => x.text === text);
+  };
+  const page = (o: Record<string, string> = {}) => ({
+    "Content-Type": "application/json",
+    Host: `127.0.0.1:${s.port}`,
+    Origin: `http://127.0.0.1:${s.port}`,
+    ...o,
+  });
+  const setMute = (muted: boolean, headers: Record<string, string>, minutes?: number) =>
+    fetch(`${s.base}/mute`, { method: "POST", headers, body: JSON.stringify(minutes ? { muted, minutes } : { muted }) });
+
+  test("session is stored with the line and returned by /log", async () => {
+    await setMute(false, page());
+    await fetch(`${s.base}/notify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "session line", voice: "aurelia", session: "%7" }),
+    });
+    // Wait for the FINAL outcome: the fake player runs 4s, and a line still
+    // playing would hold the queue for the next test.
+    const l = await waitFor(async () => { const x = await logLine("session line"); return x?.outcome === "played" ? x : undefined; }, 7000);
+    expect(l.session).toBe("%7");
+  }, 10_000);
+
+  test("who may toggle mute", async () => {
+    // Positive controls.
+    expect((await setMute(false, page())).status).toBe(200);
+    expect((await setMute(false, { "Content-Type": "application/json" })).status).toBe(200); // local hook, no Origin
+    // Refusals.
+    expect((await setMute(true, page({ Origin: "http://evil.example" }))).status).toBe(401);
+    expect((await setMute(true, page({ Host: "evil.example:8770", Origin: "http://evil.example:8770" }))).status).toBe(401);
+    expect((await setMute(true, page({ "cf-connecting-ip": "203.0.113.9" }))).status).toBe(401);
+    expect((await fetch(`${s.base}/mute`)).status).toBe(200);
+    const st = await (await fetch(`${s.base}/mute`)).json();
+    expect(st.muted).toBe(false); // none of the refused requests took effect
+    expect((await fetch(`${s.base}/mute`, { method: "POST", headers: page(), body: "{}" })).status).toBe(400);
+  });
+
+  test("muting stops the line being played, without an afplay fallback", async () => {
+    await setMute(false, page());
+    const before = s.calls().length;
+    await fetch(`${s.base}/notify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "long line", voice: "aurelia" }),
+    });
+    await waitFor(async () => ((await logLine("long line"))?.outcome === "speaking" && s.calls().length > before ? true : undefined), 3000);
+    const t0 = Date.now();
+    expect((await setMute(true, page(), 60)).status).toBe(200);
+    const l = await waitFor(async () => { const x = await logLine("long line"); return x?.outcome === "muted" ? x : undefined; }, 2000);
+    expect(Date.now() - t0).toBeLessThan(2000); // well under the 4s the player would run
+    expect(l.error).toBe("stopped by mute");
+    expect(s.calls().slice(before)).toEqual(["play"]); // no afplay
+  });
+
+  test("lines arriving while muted are logged 'muted', never synthesised, never played", async () => {
+    const before = s.calls().length;
+    const synthBefore = s.synths();
+    for (const path of ["/notify", "/speak/queue", "/speak"]) {
+      const text = `muted via ${path}`;
+      const body = path === "/notify" ? { message: text, voice: "cybill" } : { text, voice: "cybill" };
+      const r = await fetch(`${s.base}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      expect(r.status).toBe(200);
+      const l = await waitFor(async () => { const x = await logLine(text); return x?.outcome === "muted" ? x : undefined; }, 3000);
+      expect(l.persona).toBe("cybill");
+    }
+    expect(s.calls().length).toBe(before);
+    expect(s.synths()).toBe(synthBefore); // muted lines cost no GPU time
+    expect((await (await fetch(`${s.base}/health`)).json()).muted).toBe(true);
+  });
+
+  test("the stream reports mute state on connect", async () => {
+    const ac = new AbortController();
+    const st = await fetch(`${s.base}/lines/stream`, { signal: ac.signal });
+    const reader = st.body!.getReader();
+    let text = "";
+    while (!text.includes("event: mute")) text += new TextDecoder().decode((await reader.read()).value);
+    ac.abort();
+    expect(text).toMatch(/event: mute\ndata: \{"muted":true/);
+  });
+
+  test("mute survives a gateway restart; unmute then plays again", async () => {
+    s.stop();
+    s = await startServer("test-token", { playSeconds: 0, muteStatePath: mutePath });
+    expect((await (await fetch(`${s.base}/mute`)).json()).muted).toBe(true);
+    await setMute(false, page());
+    await fetch(`${s.base}/notify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "after unmute", voice: "aurelia" }),
+    });
+    const l = await waitFor(async () => { const x = await logLine("after unmute"); return x?.outcome === "played" ? x : undefined; }, 3000);
+    expect(l.outcome).toBe("played");
+    expect(s.calls()).toEqual(["play"]);
+  });
+});
+
+// ── Original (pre-transformation) text ──────────────────────────
+
+describe("requestedOriginal", () => {
+  test("accepts a string, trims it, caps its length", () => {
+    expect(requestedOriginal({ original: " PR 32 merged; CI green. " })).toBe("PR 32 merged; CI green.");
+    expect(requestedOriginal({ original: "" })).toBeUndefined();
+    expect(requestedOriginal({ original: 7 })).toBeUndefined();
+    expect(requestedOriginal({ original: "x".repeat(11) }, 10)).toBeUndefined();
+    expect(requestedOriginal(null)).toBeUndefined();
+  });
+});
+
+describe("server integration: original text", () => {
+  let s: Instance;
+  beforeAll(async () => { s = await startServer("test-token"); });
+  afterAll(() => s?.stop());
+
+  const final = (text: string) => waitFor(async () => {
+    const j = await (await fetch(`${s.base}/log`)).json();
+    const l = j.lines.find((x: any) => x.text === text);
+    return l && l.outcome !== "queued" && l.outcome !== "speaking" ? l : undefined;
+  }, 4000);
+
+  test("the log shows the original; the TTS payload is kept as `spoken`", async () => {
+    await fetch(`${s.base}/notify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "[⚠️ caution] pie 32 merged; C I green.", original: "PR 32 merged; CI green.", voice: "cybill" }),
+    });
+    const l = await final("PR 32 merged; CI green.");
+    expect(l.spoken).toBe("[⚠️ caution] pie 32 merged; C I green.");
+    expect(l.outcome).toBe("played");
+  });
+
+  test("without `original`, the payload is the text and nothing extra is stored", async () => {
+    await fetch(`${s.base}/speak/queue`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "plain line", voice: "aurelia" }),
+    });
+    const l = await final("plain line");
+    expect(l.spoken).toBeUndefined();
+  });
+
+  test("an original identical to the payload stores no duplicate", async () => {
+    await fetch(`${s.base}/speak/queue`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "same both ways", original: "same both ways", voice: "aurelia" }),
+    });
+    const l = await final("same both ways");
+    expect(l.spoken).toBeUndefined();
+  });
 });

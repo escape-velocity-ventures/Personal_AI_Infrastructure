@@ -22,7 +22,11 @@
 # the shared whole-house endpoint, a materially different risk.)
 set -uo pipefail
 
-export PATH="$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+# ~/.local/bin is where TinkerBelle's scripts/install-clis.sh puts tb-sec by
+# default. Without it, hosts whose tb-sec lives only there (charybdis,
+# aristotle, socrates) silently start with no Dante token, so every line
+# fails plato's auth and falls through to the local `say` tier.
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE_DIR="$HOME/.cache/pai-voice-system"

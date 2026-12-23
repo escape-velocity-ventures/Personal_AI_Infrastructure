@@ -3,8 +3,8 @@
 Local text-to-speech backend for the PAI voice server, using **Qwen3-TTS via
 [mlx-audio](https://github.com/Blaizzy/mlx-audio)** on Apple Silicon. This is
 the "Local Qwen3-TTS sidecar" tier the voice server already expected
-(`../VoiceServer/server.ts`, Tier 2). It clones each persona's voice from its
-original ElevenLabs voice and serves speech fully offline.
+(`../VoiceServer/server.ts`, Tier 2). It clones each persona's voice from a
+short reference recording and serves speech fully offline.
 
 > **Why not LM Studio?** LM Studio can *load* the `qwen3_tts` GGUF but its server
 > exposes no TTS HTTP route (`/v1/audio/speech` → "Unexpected endpoint or
@@ -31,17 +31,23 @@ POST /tts   { "text": str, "voice": str, "speed": float }  →  audio/wav (16-bi
 GET  /health                                               →  200 {"status":"ok"}
 ```
 
-For each request the sidecar looks for `refs/<voice>.wav` + `refs/<voice>.txt`:
+For each request the sidecar looks for `<voice>.wav` + `<voice>.txt`, first in the
+private directory (`QWEN3_PRIVATE_REFS_DIR`, default
+`~/.local/share/pai-voice-system/refs`), then in `refs/`:
 - **found → clone mode** — reproduces that speaker's timbre (`generate(ref_audio, ref_text, speed)`)
 - **missing → design mode** — synthesizes from the `instruct` description in `voices.json`
 
 ## Voices
 
-| Persona | Source (ElevenLabs) | Reference |
+| Persona | Source | Reference |
 |---------|---------------------|-----------|
-| aurelia | Influencer Emily (Irish) | `refs/aurelia.wav` |
+| aurelia | Our own cast voice | private directory only |
 | tinkerbelle | Jessica – Playful, Bright, Warm | `refs/tinkerbelle.wav` |
 | cybill | Elizabeth – Professional British Narrator | `refs/cybill.wav` |
+
+**Never commit Aurelia's recording here.** This repository has a public mirror.
+Copy `aurelia.wav` and `aurelia.txt` into the private directory on each machine
+that runs the sidecar. Without them she gets the `voices.json` description voice.
 
 Roles without a reference (`will`, `researcher`, `analyst`, …) use description
 prompts in `voices.json`.
@@ -53,6 +59,7 @@ prompts in `voices.json`.
 | `server.py` | The sidecar HTTP server (single-threaded — MLX GPU streams are thread-affine). |
 | `voices.json` | Voice-design `instruct` prompts (fallback for voices without a reference). |
 | `refs/` | Cloning references: `<persona>.wav` + `<persona>.txt` (transcript). |
+| `voice_refs.py` | Finds a voice's reference, private directory first. |
 | `generate-refs.ts` | One-time: pull references from ElevenLabs voice IDs (reads key from `~/.env`). |
 | `list-voices.ts` | List the account's ElevenLabs voices (resolve names → IDs). |
 | `start-voice-stack.sh` | Dev launcher for sidecar + voice server (launchd is the durable path). |

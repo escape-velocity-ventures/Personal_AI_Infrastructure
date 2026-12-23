@@ -14,6 +14,7 @@ import { spawn } from "child_process";
 import { homedir, hostname } from "os";
 import { join } from "path";
 import { existsSync, readFileSync } from "fs";
+import { QWEN3_VOICE_MAP, elevenLabsVoiceFor } from "./voice-map";
 
 // Load .env from user home directory
 const envPath = join(homedir(), '.env');
@@ -59,33 +60,6 @@ const DANTE_TTS_TIMEOUT = parseInt(process.env.DANTE_TTS_TIMEOUT || '30000');  /
 // Qwen3-TTS endpoints — local sidecar for fallback when off-site
 const QWEN3_LOCAL_URL = process.env.QWEN3_LOCAL_URL || 'http://localhost:8889';
 const QWEN3_LOCAL_TIMEOUT = 15000;   // 15s — MLX inference on Apple Silicon takes 2-8s depending on text length
-
-// Map ElevenLabs voice IDs → Qwen3 voice reference names
-const QWEN3_VOICE_MAP: Record<string, string> = {
-  // --- Primary voices ---
-  'odyUrTN5HMVKujvVAgWW': 'aurelia',     // Aurelia (DA)
-  'cgSgspJ2msm6clMCkdW9': 'tinkerbelle', // TinkerBelle
-
-  // --- Role-based voices (voices.json) ---
-  'bIHbv24MWmeRgasZH58o': 'will',        // Default/Assistant/Engineer/Security
-  'MClEFoImJXBTgLwdLI5n': 'researcher',  // Researcher/Architect/Designer/Writer
-  'M563YhMmA0S8vEYwkgYa': 'analyst',     // Analyst/Intern
-
-  // --- Named agent voices ---
-  'fTtv3eikoepIosk8dTZ5': 'vera',        // Vera Sterling (Algorithm)
-  'ZF6FPAbjXT4488VcRRnw': 'priya',       // Priya Desai (Artist + Designer)
-  'AXdMgz6evoL7OPd7eU12': 'ava',         // Ava Chen/Sterling (Researchers + QA)
-  '8xsdoepm9GrzPPzYsiLP': 'remy',        // Remy (CodexResearcher)
-  'iLVmqjzCGGvqtMCk6vVQ': 'marcus',     // Marcus Webb (Engineer + Gemini)
-  'fSw26yDDQPyodv5JgLow': 'johannes',    // Johannes (GrokResearcher)
-  // NOTE: serena (muZKMsIDGYtIkjjiUS82) and rook (xvHLFjaUEpx4BOf7EiDd)
-  // not cloned — ElevenLabs voices deleted/expired. They fall through to ElevenLabs API.
-};
-
-// Reverse map: Qwen3 friendly names → ElevenLabs voice IDs (for tier 3 fallback)
-const ELEVENLABS_VOICE_MAP: Record<string, string> = Object.fromEntries(
-  Object.entries(QWEN3_VOICE_MAP).map(([elevenId, qwenName]) => [qwenName, elevenId])
-);
 
 // Speak via Dante TTS gateway — fire-and-forget, plays on remote speakers
 async function speakViaDante(
@@ -217,7 +191,7 @@ try {
 
 if (!daVoiceId) {
   console.warn('No Voice ID found in DAIDENTITY.md');
-  console.warn('Add: **Voice ID:** your_elevenlabs_voice_id to DAIDENTITY.md');
+  console.warn('Add: **Voice ID:** your_voice_name (or an ElevenLabs voice ID) to DAIDENTITY.md');
 }
 
 // Default voice ID: DAIDENTITY.md is source of truth, env var is fallback
@@ -604,10 +578,11 @@ async function sendNotification(
     }
 
     // --- Tier 3: ElevenLabs API ---
-    if (!played && ELEVENLABS_API_KEY && TTS_BACKEND !== 'qwen3') {
+    const elevenVoice = elevenLabsVoiceFor(voice, qwen3Voice);
+    if (!played && ELEVENLABS_API_KEY && TTS_BACKEND !== 'qwen3' && elevenVoice === null) {
+      console.log(`[Tier 3] Skipped: ${qwen3Voice || voice} has no ElevenLabs voice`);
+    } else if (!played && ELEVENLABS_API_KEY && TTS_BACKEND !== 'qwen3' && elevenVoice !== null) {
       try {
-        // Resolve friendly name → ElevenLabs voice ID (e.g. 'aurelia' → 'odyUrTN5HMVKujvVAgWW')
-        const elevenVoice = ELEVENLABS_VOICE_MAP[voice] || voice;
         console.log(`[Tier 3] ElevenLabs: voice=${elevenVoice}${elevenVoice !== voice ? ` (from ${voice})` : ''}, speed=${speed}, stability=${settings.stability}`);
         const audioBuffer = await generateSpeech(spokenMessage, elevenVoice, prosody);
         await playAudio(audioBuffer, volume);
@@ -801,7 +776,7 @@ const server = serve({
           tts_cascade: [
             { tier: 1, name: "dante-tts", url: DANTE_TTS_URL, available: danteHealthy },
             { tier: 2, name: "local-qwen3", url: QWEN3_LOCAL_URL, available: localHealthy },
-            { tier: 3, name: "elevenlabs", available: !!ELEVENLABS_API_KEY },
+            { tier: 3, name: "elevenlabs", available: !!ELEVENLABS_API_KEY && TTS_BACKEND !== 'qwen3' },
             { tier: 4, name: "macos-say", available: true },
           ],
           default_voice_id: DEFAULT_VOICE_ID,

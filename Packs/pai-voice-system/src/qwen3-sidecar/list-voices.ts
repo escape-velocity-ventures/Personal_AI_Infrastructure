@@ -21,7 +21,7 @@ if (!r.ok) { console.error("HTTP", r.status, (await r.text()).slice(0, 300)); pr
 const data = await r.json();
 const voices = data.voices || [];
 console.log(`account has ${voices.length} voices\n`);
-const want = /sarah|ava|emily|influencer/i;
+const want = /sarah|ava/i;
 for (const v of voices) {
   const labels = v.labels || {};
   const tag = `${labels.gender || ""} ${labels.accent || ""} ${labels.description || ""} ${v.category || ""}`.trim();

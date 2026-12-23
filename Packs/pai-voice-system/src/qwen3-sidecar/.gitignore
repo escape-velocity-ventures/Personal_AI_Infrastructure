@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 smoke.wav
 clone-smoke.wav
+# Kept outside this repo, which has a public mirror (see README)
+refs/aurelia.*

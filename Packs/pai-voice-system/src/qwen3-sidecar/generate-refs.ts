@@ -28,11 +28,10 @@ if (!apiKey) {
 }
 
 // ElevenLabs source voices per persona (resolved by name from the account, 2026-07-02):
-//   aurelia     = "Influencer Emily"                     (female, Irish)
+// Aurelia is not here: her voice is our own, and her recording is kept out of this repo.
 //   tinkerbelle = "Jessica – Playful, Bright, Warm"      (female, American)
 //   cybill      = "Elizabeth – Professional British Narrator" (female, British)
 const PERSONAS: Record<string, string> = {
-  aurelia: "odyUrTN5HMVKujvVAgWW",
   tinkerbelle: "cgSgspJ2msm6clMCkdW9",
   cybill: "AXdMgz6evoL7OPd7eU12",
 };

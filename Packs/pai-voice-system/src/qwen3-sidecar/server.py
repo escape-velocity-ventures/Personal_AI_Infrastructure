@@ -15,6 +15,7 @@ reference audio required.
 Env:
     QWEN3_SIDECAR_PORT   default 8889
     QWEN3_MODEL          default mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit
+    QWEN3_PRIVATE_REFS_DIR  recordings kept outside this repo (see voice_refs.py)
 """
 import io
 import json
@@ -29,11 +30,12 @@ import numpy as np
 
 from mlx_audio.tts.utils import load_model
 
+from voice_refs import ref_for
+
 PORT = int(os.environ.get("QWEN3_SIDECAR_PORT", "8889"))
 # Base model does BOTH voice cloning (ref_audio) and voice-design (instruct).
 MODEL_ID = os.environ.get("QWEN3_MODEL", "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit")
 HERE = os.path.dirname(os.path.abspath(__file__))
-REFS_DIR = os.path.join(HERE, "refs")
 
 with open(os.path.join(HERE, "voices.json")) as f:
     VOICES = json.load(f)
@@ -41,16 +43,6 @@ with open(os.path.join(HERE, "voices.json")) as f:
 def instruct_for(voice: str) -> str:
     entry = VOICES.get((voice or "").lower()) or VOICES.get("default")
     return entry["instruct"]
-
-def ref_for(voice: str):
-    """Return (wav_path, ref_text) if a cloning reference exists for this voice, else None."""
-    name = (voice or "").lower()
-    wav = os.path.join(REFS_DIR, f"{name}.wav")
-    txt = os.path.join(REFS_DIR, f"{name}.txt")
-    if os.path.exists(wav) and os.path.exists(txt):
-        with open(txt) as fh:
-            return wav, fh.read().strip()
-    return None
 
 print(f"[qwen3-sidecar] loading {MODEL_ID} ...", flush=True)
 _t0 = time.time()
